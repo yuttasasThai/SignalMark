@@ -1,0 +1,6 @@
+{
+  "name": "SignalMark Studio",
+  "description": "โปรแกรมแก้ไขวิดีโอสื่อการสอน สำหรับปักจุดมาร์กวัดค่าไฟและสัญญาณตามลำดับ พร้อมเสียงติ๊กและกำหนดความยาว 15-30 วินาที",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

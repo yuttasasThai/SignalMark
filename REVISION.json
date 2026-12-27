@@ -1,0 +1,43 @@
+{
+  "appName": "SignalMark Studio",
+  "revision": 3,
+  "label": "rev.003",
+  "version": "1.0.3",
+  "updatedAt": "2026-12-27T11:41:13.276Z",
+  "totalFiles": 50,
+  "history": [
+    {
+      "revision": 3,
+      "label": "rev.003",
+      "version": "1.0.3",
+      "updatedAt": "2026-12-27T11:41:13.276Z",
+      "addedCount": 0,
+      "modifiedCount": 2,
+      "removedCount": 0,
+      "totalFiles": 50,
+      "summary": "แก้ไข 2 ไฟล์"
+    },
+    {
+      "revision": 2,
+      "label": "rev.002",
+      "version": "1.0.2",
+      "updatedAt": "2026-12-27T11:25:50.513Z",
+      "addedCount": 1,
+      "modifiedCount": 8,
+      "removedCount": 0,
+      "totalFiles": 50,
+      "summary": "เพิ่ม 1 · แก้ไข 8 ไฟล์"
+    },
+    {
+      "revision": 1,
+      "label": "rev.001",
+      "version": "1.0.1",
+      "updatedAt": "2026-12-27T11:19:30.164Z",
+      "addedCount": 49,
+      "modifiedCount": 0,
+      "removedCount": 0,
+      "totalFiles": 49,
+      "summary": "ชุดซอร์สโค้ดเริ่มต้น (49 ไฟล์) พร้อมขึ้น GitHub และ Vercel"
+    }
+  ]
+}

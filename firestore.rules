@@ -1,0 +1,133 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidLinkId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 40 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerifiedEmail() && request.auth.token.email == 'yuttasas.54@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || (
+        isVerifiedEmail() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidAdminConfig(data) {
+      return data.keys().hasAll(['passcodeHash', 'passcodeSalt', 'ownerUid', 'updatedAt'])
+        && data.keys().hasOnly(['passcodeHash', 'passcodeSalt', 'ownerUid', 'updatedAt'])
+        && data.passcodeHash is string && data.passcodeHash.size() >= 32 && data.passcodeHash.size() <= 128
+        && data.passcodeSalt is string && data.passcodeSalt.size() >= 16 && data.passcodeSalt.size() <= 64
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserLink(data, linkId) {
+      return data.keys().hasAll([
+          'linkId', 'displayName', 'passwordHash', 'passwordSalt',
+          'expiresAt', 'isExpired', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'linkId', 'displayName', 'passwordHash', 'passwordSalt',
+          'expiresAt', 'isExpired', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.linkId is string && data.linkId == linkId && isValidLinkId(data.linkId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.passwordHash is string && data.passwordHash.size() >= 32 && data.passwordHash.size() <= 128
+        && data.passwordSalt is string && data.passwordSalt.size() >= 16 && data.passwordSalt.size() <= 64
+        && data.expiresAt is timestamp
+        && data.isExpired is bool
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Admin allowlist (read own entry or bootstrap admin; writes restricted to bootstrap admin)
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isBootstrapAdmin());
+      allow list: if isBootstrapAdmin();
+      allow create: if isValidId(uid) && isBootstrapAdmin()
+        && incoming().keys().hasAll(['uid', 'createdAt'])
+        && incoming().keys().hasOnly(['uid', 'createdAt'])
+        && incoming().uid == uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(uid) && isBootstrapAdmin();
+    }
+
+    // Admin hashed passcode settings (strictly admin-only)
+    match /adminConfig/{configId} {
+      allow get: if isValidId(configId) && configId == 'settings' && isAdmin();
+      allow list: if false;
+      allow create: if isValidId(configId) && configId == 'settings' && isAdmin()
+        && isValidAdminConfig(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(configId) && configId == 'settings' && isAdmin()
+        && isValidAdminConfig(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['passcodeHash', 'passcodeSalt', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Shareable User Links
+    // - get: exact linkId lookup so users visiting ?u=<linkId> can verify password & expiry status (contains no PII)
+    // - list: strictly Admin-only to prevent scraping/enumerating user links
+    // - create/delete: strictly Admin-only
+    // - update: Admin (full non-immutable control) OR active non-expired link holder updating ONLY passwordHash/passwordSalt/updatedAt
+    match /userLinks/{linkId} {
+      allow get: if isValidLinkId(linkId);
+      allow list: if isAdmin();
+      allow create: if isValidLinkId(linkId) && isAdmin()
+        && isValidUserLink(incoming(), linkId)
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidLinkId(linkId)
+        && isValidUserLink(incoming(), linkId)
+        && incoming().linkId == existing().linkId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'passwordHash', 'passwordSalt', 'expiresAt', 'isExpired', 'updatedAt'
+          ])) ||
+          (existing().isExpired == false
+            && request.time < existing().expiresAt
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'passwordHash', 'passwordSalt', 'updatedAt'
+            ]))
+        );
+      allow delete: if isValidLinkId(linkId) && isAdmin();
+    }
+  }
+}

@@ -1,0 +1,133 @@
+{
+  "entities": {
+    "AdminConfig": {
+      "title": "AdminConfig",
+      "description": "Salted hash configuration for the masked Admin panel passcode.",
+      "type": "object",
+      "properties": {
+        "passcodeHash": {
+          "type": "string",
+          "description": "Hex-encoded PBKDF2/SHA-256 hash of the admin passcode.",
+          "minLength": 32,
+          "maxLength": 128
+        },
+        "passcodeSalt": {
+          "type": "string",
+          "description": "Hex-encoded random salt for the admin passcode.",
+          "minLength": 16,
+          "maxLength": 64
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner who configured the passcode.",
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last passcode update."
+        }
+      },
+      "required": ["passcodeHash", "passcodeSalt", "ownerUid", "updatedAt"]
+    },
+    "UserLink": {
+      "title": "UserLink",
+      "description": "Shareable user access link with salted password hash, expiration date, and instant revoke flag.",
+      "type": "object",
+      "properties": {
+        "linkId": {
+          "type": "string",
+          "description": "URL-safe identifier used in ?u=<linkId>.",
+          "minLength": 3,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Human-readable user label shown in Admin and user badge.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "passwordHash": {
+          "type": "string",
+          "description": "Hex-encoded PBKDF2/SHA-256 hash of the user's password.",
+          "minLength": 32,
+          "maxLength": 128
+        },
+        "passwordSalt": {
+          "type": "string",
+          "description": "Hex-encoded random salt for the user's password.",
+          "minLength": 16,
+          "maxLength": 64
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Expiration timestamp after which the link cannot be used."
+        },
+        "isExpired": {
+          "type": "boolean",
+          "description": "Manual instant-expiration flag controlled by Admin."
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "Admin UID who created this link.",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the link was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": [
+        "linkId",
+        "displayName",
+        "passwordHash",
+        "passwordSalt",
+        "expiresAt",
+        "isExpired",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Trusted admin allowlist document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the admin.",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp."
+        }
+      },
+      "required": ["uid", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Additional admin accounts allowlisted by UID."
+    },
+    "/adminConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AdminConfig" },
+      "description": "Stores hashed admin passcode configuration (settings document only)."
+    },
+    "/userLinks/{linkId}": {
+      "schema": { "$ref": "#/entities/UserLink" },
+      "description": "Shareable user links managed by Admin with expiration and self-service password change."
+    }
+  }
+}
