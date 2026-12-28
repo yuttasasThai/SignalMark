@@ -19,6 +19,10 @@ interface InsetMediaFrameProps {
   baseOffsetY: number;
   /** Optional base logical width at scale = 1 (default 112) */
   baseWidth?: number;
+  /** When true, center frame directly on anchor (used when measurement circle is hidden) */
+  centered?: boolean;
+  /** Optional sequence number badge shown at top-right corner when measurement circle is hidden */
+  seqBadge?: number;
   /** Show subtle resize badge when active */
   onSelect?: () => void;
   onUpdate?: (patch: Partial<InsetMedia>) => void;
@@ -35,6 +39,8 @@ export function InsetMediaFrame({
   parentScale = 1,
   baseOffsetY,
   baseWidth = 112,
+  centered = false,
+  seqBadge,
   onSelect,
   onUpdate,
   onOpenEditor,
@@ -278,7 +284,7 @@ export function InsetMediaFrame({
     window.addEventListener('blur', cleanup);
   };
 
-  const centerY = baseOffsetY + height / 2 + offsetY;
+  const centerY = (centered ? 0 : baseOffsetY + height / 2) + offsetY;
 
   return (
     <div
@@ -339,6 +345,16 @@ export function InsetMediaFrame({
           className="w-full h-full object-cover pointer-events-none select-none"
           draggable={false}
         />
+      )}
+
+      {/* Optional sequence badge when measurement circle is hidden */}
+      {typeof seqBadge === 'number' && seqBadge > 0 && (
+        <span
+          className="absolute top-1 right-1 w-5 h-5 rounded-full flex items-center justify-center font-mono text-[10px] font-bold text-slate-950 border-2 border-[#0B0F17] shadow pointer-events-none"
+          style={{ backgroundColor: color }}
+        >
+          {seqBadge}
+        </span>
       )}
 
       {/* Subtle scale feedback pill while pinching/resizing */}

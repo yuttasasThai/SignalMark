@@ -89,7 +89,7 @@ function triggerBlobDownload(blob: Blob, fileName: string) {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  window.setTimeout(() => URL.revokeObjectURL(url), 15000);
 }
 
 function isZipSignature(buf: ArrayBuffer): boolean {
@@ -119,19 +119,36 @@ export function SourceCodePanel({ onToast }: SourceCodePanelProps) {
     }
   });
 
+  const archiveBase = `${import.meta.env.BASE_URL || '/'}source-archive`.replace(/\/{2,}/g, '/');
+
   const loadManifest = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const res = await fetch(`/source-archive/revision.json?t=${Date.now()}`, {
-        cache: 'no-store',
-      });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
-      const text = await res.text();
+      const fetchOnce = async () => {
+        const res = await fetch(`${archiveBase}/revision.json?t=${Date.now()}`, {
+          cache: 'no-store',
+          headers: { Accept: 'application/json' },
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return await res.text();
+      };
+
+      let text = await fetchOnce();
       if (looksLikeHtml(text)) {
-        throw new Error('ระบบยังไม่ได้สร้างชุดไฟล์ซอร์สโค้ด กรุณารีสตาร์ทหรือ build ใหม่อีกครั้ง');
+        // Retry once after unregistering any stale cache match for /source-archive/
+        if ('caches' in window) {
+          const keys = await caches.keys().catch(() => [] as string[]);
+          await Promise.all(keys.map((k) => caches.open(k).then((c) => c.delete(`${archiveBase}/revision.json`))));
+        }
+        text = await fetchOnce();
+      }
+      if (looksLikeHtml(text)) {
+        throw new Error(
+          'หน้านี้ไม่พบชุดไฟล์ /source-archive/revision.json (อาจกำลังเปิดลิงก์เก่าหรือลิงก์ Shared ก่อนรีบิลด์) กรุณาเปิดหน้า Dev/Preview ล่าสุดแล้วกดลองโหลดใหม่ครับ'
+        );
       }
       const data = JSON.parse(text) as RevisionManifest;
       if (!data || typeof data.revision !== 'number') {
@@ -147,7 +164,7 @@ export function SourceCodePanel({ onToast }: SourceCodePanelProps) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [archiveBase]);
 
   useEffect(() => {
     void loadManifest();
@@ -166,8 +183,8 @@ export function SourceCodePanel({ onToast }: SourceCodePanelProps) {
     if (!manifest) return;
     const isFull = type === 'full';
     const url = isFull
-      ? `/source-archive/full-source.zip?r=${manifest.revision}&t=${Date.now()}`
-      : `/source-archive/latest-patch.zip?r=${manifest.revision}&t=${Date.now()}`;
+      ? `${archiveBase}/full-source.zip?r=${manifest.revision}&t=${Date.now()}`
+      : `${archiveBase}/latest-patch.zip?r=${manifest.revision}&t=${Date.now()}`;
     const fileName = isFull ? manifest.fullZipName : manifest.patchZipName;
 
     setDownloading(type);
@@ -200,7 +217,7 @@ export function SourceCodePanel({ onToast }: SourceCodePanelProps) {
     setDownloading('patch-diff');
     setErrorMsg(null);
     try {
-      const res = await fetch(`/source-archive/latest.patch?r=${manifest.revision}&t=${Date.now()}`, {
+      const res = await fetch(`${archiveBase}/latest.patch?r=${manifest.revision}&t=${Date.now()}`, {
         cache: 'no-store',
       });
       if (!res.ok) {

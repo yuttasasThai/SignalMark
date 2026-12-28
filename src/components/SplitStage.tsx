@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Check,
   ChevronDown,
   Clock,
   Crosshair,
@@ -21,20 +22,26 @@ import {
   SlidersHorizontal,
   Timer,
   Trash2,
+  Type,
+  Undo2,
   Unlock,
   Upload,
   X,
   ZoomIn,
 } from 'lucide-react';
 import type {
+  DashedLineAnnotation,
+  DashedLinePoint,
   InsetMedia,
   MarkerPointerStyle,
   MarkerPoint,
   MarkerZoomFocus,
   MediaTransform,
   StudioProject,
+  TextBoxAnnotation,
 } from '../types';
 import {
+  ANNOTATION_COLORS,
   DEFAULT_CALLOUT_SCALE,
   DEFAULT_INSET_SCALE,
   DEFAULT_MARKER_SIZE,
@@ -46,17 +53,27 @@ import {
   MAX_MARKERS_LIMIT,
   MIN_INSET_SCALE,
   MIN_MARKERS,
+  buildDashedLinePatchFromPoints,
   clampInsetScale,
   clampMaxMarkers,
+  computeInsetBoxSize,
   createDefaultZoomFocus,
   formatTimecode,
+  getDashedLinePoints,
   getMarkerEndTime,
   getMarkerLeadInSec,
+  getRectEdgePoint,
+  hexToRgba,
+  isAnnotationVisibleAt,
   isMarkerTopVisibleAt,
   isMarkerVisibleAt,
   sortMarkersByTime,
 } from '../types';
-import { getEffectiveMarkerCoords, stagePctToMediaAnchor } from '../utils/mediaCoords';
+import {
+  getEffectiveDashedLinePoints,
+  getEffectiveMarkerCoords,
+  stagePctToMediaAnchor,
+} from '../utils/mediaCoords';
 import {
   SVG_H,
   SVG_W,
@@ -129,6 +146,12 @@ interface SplitStageProps {
   onUploadInsetMedia: (markerId: string, file: File) => void;
   onUpdateInsetMedia: (markerId: string, patch: Partial<InsetMedia>) => void;
   onRemoveInsetMedia: (markerId: string) => void;
+  onAddTextBox: (x?: number, y?: number) => TextBoxAnnotation;
+  onUpdateTextBox: (id: string, patch: Partial<TextBoxAnnotation>) => void;
+  onDeleteTextBox: (id: string) => void;
+  onAddDashedLine: (line: Omit<DashedLineAnnotation, 'id'>) => DashedLineAnnotation;
+  onUpdateDashedLine: (id: string, patch: Partial<DashedLineAnnotation>) => void;
+  onDeleteDashedLine: (id: string) => void;
 }
 
 function normalizeRot(deg: number): number {
@@ -197,6 +220,12 @@ export function SplitStage({
   onUploadInsetMedia,
   onUpdateInsetMedia,
   onRemoveInsetMedia,
+  onAddTextBox,
+  onUpdateTextBox,
+  onDeleteTextBox,
+  onAddDashedLine,
+  onUpdateDashedLine,
+  onDeleteDashedLine,
 }: SplitStageProps) {
   const overviewStageRef = useRef<HTMLDivElement>(null);
   const zoomStageRef = useRef<HTMLDivElement>(null);
@@ -207,6 +236,7 @@ export function SplitStage({
   const insetUploadTargetIdRef = useRef<string | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const overviewDragCleanupRef = useRef<(() => void) | null>(null);
+  const lineDrawCleanupRef = useRef<(() => void) | null>(null);
   const addMenuRef = useRef<HTMLDivElement>(null);
 
   const [mediaAspect, setMediaAspect] = useState<number>(16 / 9);
@@ -227,6 +257,14 @@ export function SplitStage({
   const [filteredMarkerId, setFilteredMarkerId] = useState<string | null>(null);
   const [popupEditPart, setPopupEditPart] = useState<'tip' | 'label'>('tip');
   const [popupNudgeStep, setPopupNudgeStep] = useState<number>(1.0);
+  const [isDrawingLineMode, setIsDrawingLineMode] = useState(false);
+  const [draftPoints, setDraftPoints] = useState<DashedLinePoint[]>([]);
+  const [draftCursor, setDraftCursor] = useState<{ x: number; y: number } | null>(null);
+  const [appendingLineId, setAppendingLineId] = useState<string | null>(null);
+  const [activeLinePopupId, setActiveLinePopupId] = useState<string | null>(null);
+  const [activeTextPopupId, setActiveTextPopupId] = useState<string | null>(null);
+  const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
+  const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
 
   const onMoveMarkerPartRef = useRef(onMoveMarkerPart);
   const onSelectMarkerRef = useRef(onSelectMarker);
@@ -267,13 +305,21 @@ export function SplitStage({
   }, []);
 
   useEffect(() => {
-    if (!timingPopupMarkerId) return;
+    if (!timingPopupMarkerId && !activeLinePopupId && !activeTextPopupId && !isDrawingLineMode) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setTimingPopupMarkerId(null);
+      if (e.key === 'Escape') {
+        setTimingPopupMarkerId(null);
+        setActiveLinePopupId(null);
+        setActiveTextPopupId(null);
+        setIsDrawingLineMode(false);
+        setDraftPoints([]);
+        setDraftCursor(null);
+        setAppendingLineId(null);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [timingPopupMarkerId]);
+  }, [timingPopupMarkerId, activeLinePopupId, activeTextPopupId, isDrawingLineMode]);
 
   useEffect(() => {
     if (editingMarkerId && inlineInputRef.current) {
@@ -341,6 +387,7 @@ export function SplitStage({
     return () => {
       dragCleanupRef.current?.();
       overviewDragCleanupRef.current?.();
+      lineDrawCleanupRef.current?.();
     };
   }, []);
 
@@ -404,6 +451,14 @@ export function SplitStage({
   rightViewBoxRef.current = rightViewBox;
   const isPlacementModeRef = useRef(isPlacementMode);
   isPlacementModeRef.current = isPlacementMode;
+  const isDrawingLineModeRef = useRef(isDrawingLineMode);
+  isDrawingLineModeRef.current = isDrawingLineMode;
+  const onUpdateTextBoxRef = useRef(onUpdateTextBox);
+  onUpdateTextBoxRef.current = onUpdateTextBox;
+  const onUpdateDashedLineRef = useRef(onUpdateDashedLine);
+  onUpdateDashedLineRef.current = onUpdateDashedLine;
+  const onAddDashedLineRef = useRef(onAddDashedLine);
+  onAddDashedLineRef.current = onAddDashedLine;
 
   const activeBoxMarker = isPlaying
     ? (zoomCam.activeMarkerId
@@ -454,7 +509,7 @@ export function SplitStage({
 
     const onTouchStart = (e: TouchEvent) => {
       if (e.touches.length === 2) {
-        if (isPlacementModeRef.current || isOnInsetMedia(e.target)) return;
+        if (isPlacementModeRef.current || isDrawingLineModeRef.current || isOnInsetMedia(e.target)) return;
         const t0 = e.touches[0];
         const t1 = e.touches[1];
         const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
@@ -471,7 +526,12 @@ export function SplitStage({
         e.preventDefault();
         return;
       }
-      if (e.touches.length === 1 && !isPlacementModeRef.current && !isOnMarker(e.target)) {
+      if (
+        e.touches.length === 1 &&
+        !isPlacementModeRef.current &&
+        !isDrawingLineModeRef.current &&
+        !isOnMarker(e.target)
+      ) {
         const t = e.touches[0];
         panStart = {
           clientX: t.clientX,
@@ -564,7 +624,7 @@ export function SplitStage({
   }, []);
 
   const beginRightPanMouse = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.pointerType !== 'mouse' || e.button !== 0 || isPlacementModeRef.current) return;
+    if (e.pointerType !== 'mouse' || e.button !== 0 || isPlacementModeRef.current || isDrawingLineModeRef.current) return;
     if (e.target instanceof Element && e.target.closest('[data-marker-interactive="true"]')) return;
     const el = canonicalZoomRef.current ?? zoomStageRef.current;
     if (!el) return;
@@ -803,9 +863,330 @@ export function SplitStage({
     [mediaAspect]
   );
 
+  const commitDraftDashedLine = useCallback(
+    (pts?: DashedLinePoint[]) => {
+      const target = pts ?? draftPoints;
+      if (target.length < 2) return;
+      const synced = target.map((pt) => ({
+        x: clampPct(pt.x, 1, 99),
+        y: clampPct(pt.y, 1, 99),
+        anchor: pt.anchor ?? stagePctToMediaAnchor(pt.x, pt.y, mtRef.current, mediaAspect),
+      }));
+      const added = onAddDashedLineRef.current({
+        ...buildDashedLinePatchFromPoints(synced),
+        lockedToMedia: true,
+        color: '#F59E0B',
+        strokeWidth: 3.5,
+        dashLength: 10,
+        gapLength: 7,
+        arrowEnd: false,
+        appearTime: Number(Math.max(0, Math.min(project.duration - 0.5, currentTime)).toFixed(1)),
+        displayDuration: Number(
+          Math.max(1, Math.min(project.duration, Math.min(5, project.duration - currentTime || project.duration))).toFixed(1)
+        ),
+      });
+      setSelectedLineId(added.id);
+      setDraftPoints([]);
+      setDraftCursor(null);
+      setAppendingLineId(null);
+      setIsDrawingLineMode(false);
+    },
+    [currentTime, draftPoints, mediaAspect, project.duration]
+  );
+
+  const beginNewDashedLineDraw = useCallback(
+    (startClientX: number, startClientY: number) => {
+      lineDrawCleanupRef.current?.();
+      const startPt = clientToStagePct(startClientX, startClientY);
+      if (!startPt) return;
+      let curX = clampPct(startPt.x, 1, 99);
+      let curY = clampPct(startPt.y, 1, 99);
+      setDraftCursor({ x: curX, y: curY });
+
+      const onMove = (cx: number, cy: number) => {
+        const pt = clientToStagePct(cx, cy);
+        if (!pt) return;
+        curX = clampPct(pt.x, 1, 99);
+        curY = clampPct(pt.y, 1, 99);
+        setDraftCursor({ x: curX, y: curY });
+      };
+      const onPointerMove = (ev: PointerEvent) => {
+        ev.preventDefault();
+        onMove(ev.clientX, ev.clientY);
+      };
+      const onTouchMove = (ev: TouchEvent) => {
+        const t = ev.touches[0];
+        if (!t) return;
+        ev.preventDefault();
+        onMove(t.clientX, t.clientY);
+      };
+      const finish = (commit: boolean) => {
+        window.removeEventListener('pointermove', onPointerMove, true);
+        window.removeEventListener('touchmove', onTouchMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('touchend', onUp, true);
+        window.removeEventListener('blur', onBlur);
+        lineDrawCleanupRef.current = null;
+        setDraftCursor(null);
+        if (!commit) return;
+
+        const newPoint: DashedLinePoint = {
+          x: curX,
+          y: curY,
+          anchor: stagePctToMediaAnchor(curX, curY, mtRef.current, mediaAspect),
+        };
+
+        if (appendingLineId) {
+          const targetLine = (project.dashedLines ?? []).find((l) => l.id === appendingLineId);
+          if (targetLine) {
+            const existingEff = getEffectiveDashedLinePoints(targetLine, mtRef.current, mediaAspect);
+            const existingRaw = getDashedLinePoints(targetLine);
+            const merged: DashedLinePoint[] = existingRaw.map((rp, i) => ({
+              x: existingEff[i]?.x ?? rp.x,
+              y: existingEff[i]?.y ?? rp.y,
+              anchor:
+                targetLine.lockedToMedia !== false && rp.anchor
+                  ? rp.anchor
+                  : stagePctToMediaAnchor(
+                      existingEff[i]?.x ?? rp.x,
+                      existingEff[i]?.y ?? rp.y,
+                      mtRef.current,
+                      mediaAspect
+                    ),
+            }));
+            merged.push(newPoint);
+            onUpdateDashedLineRef.current(targetLine.id, {
+              ...buildDashedLinePatchFromPoints(merged),
+              lockedToMedia: targetLine.lockedToMedia !== false,
+            });
+            setSelectedLineId(targetLine.id);
+          }
+          return;
+        }
+
+        setDraftPoints((prev) => [...prev, newPoint]);
+      };
+      const onUp = () => finish(true);
+      const onBlur = () => finish(false);
+      lineDrawCleanupRef.current = () => finish(false);
+      window.addEventListener('pointermove', onPointerMove, { capture: true, passive: false });
+      window.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
+      window.addEventListener('pointerup', onUp, true);
+      window.addEventListener('touchend', onUp, true);
+      window.addEventListener('blur', onBlur);
+    },
+    [appendingLineId, clientToStagePct, mediaAspect, project.dashedLines]
+  );
+
+  const beginDashedLineDrag = useCallback(
+    (
+      startX: number,
+      startY: number,
+      line: DashedLineAnnotation,
+      mode: 'vertex' | 'move',
+      vertexIndex = 0
+    ) => {
+      lineDrawCleanupRef.current?.();
+      const rawStart = clientToStagePct(startX, startY);
+      if (!rawStart) return;
+      const origEff = getEffectiveDashedLinePoints(line, mtRef.current, mediaAspect);
+      const origPts: DashedLinePoint[] = origEff.map((p) => ({
+        x: p.x,
+        y: p.y,
+        anchor: stagePctToMediaAnchor(p.x, p.y, mtRef.current, mediaAspect),
+      }));
+      let moved = false;
+      setSelectedLineId(line.id);
+      setSelectedTextId(null);
+
+      const apply = (cx: number, cy: number) => {
+        if (!moved && Math.hypot(cx - startX, cy - startY) < 4) return;
+        moved = true;
+        const pt = clientToStagePct(cx, cy);
+        if (!pt) return;
+        if (mode === 'vertex') {
+          const nx = clampPct(pt.x, 1, 99);
+          const ny = clampPct(pt.y, 1, 99);
+          const nextPts = origPts.map((op, i) =>
+            i === vertexIndex
+              ? {
+                  x: nx,
+                  y: ny,
+                  anchor: stagePctToMediaAnchor(nx, ny, mtRef.current, mediaAspect),
+                }
+              : op
+          );
+          onUpdateDashedLineRef.current(line.id, {
+            ...buildDashedLinePatchFromPoints(nextPts),
+          });
+        } else {
+          const dx = pt.x - rawStart.x;
+          const dy = pt.y - rawStart.y;
+          const nextPts = origPts.map((op) => {
+            const nx = clampPct(op.x + dx, 1, 99);
+            const ny = clampPct(op.y + dy, 1, 99);
+            return {
+              x: nx,
+              y: ny,
+              anchor: stagePctToMediaAnchor(nx, ny, mtRef.current, mediaAspect),
+            };
+          });
+          onUpdateDashedLineRef.current(line.id, {
+            ...buildDashedLinePatchFromPoints(nextPts),
+          });
+        }
+      };
+      const onPointerMove = (ev: PointerEvent) => {
+        ev.preventDefault();
+        apply(ev.clientX, ev.clientY);
+      };
+      const onTouchMove = (ev: TouchEvent) => {
+        const t = ev.touches[0];
+        if (!t) return;
+        ev.preventDefault();
+        apply(t.clientX, t.clientY);
+      };
+      const cleanup = (fromRelease = false) => {
+        window.removeEventListener('pointermove', onPointerMove, true);
+        window.removeEventListener('touchmove', onTouchMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('touchend', onUp, true);
+        window.removeEventListener('blur', onBlur);
+        lineDrawCleanupRef.current = null;
+        if (fromRelease && !moved && mode === 'move') {
+          setTimingPopupMarkerId(null);
+          setActiveTextPopupId(null);
+          setSelectedLineId(line.id);
+        }
+      };
+      const onUp = () => cleanup(true);
+      const onBlur = () => cleanup(false);
+      lineDrawCleanupRef.current = () => cleanup(false);
+      window.addEventListener('pointermove', onPointerMove, { capture: true, passive: false });
+      window.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
+      window.addEventListener('pointerup', onUp, true);
+      window.addEventListener('touchend', onUp, true);
+      window.addEventListener('blur', onBlur);
+    },
+    [clientToStagePct, mediaAspect]
+  );
+
+  const insertDashedLineVertex = useCallback(
+    (line: DashedLineAnnotation, afterIndex: number, x: number, y: number) => {
+      const eff = getEffectiveDashedLinePoints(line, mtRef.current, mediaAspect);
+      const raw = getDashedLinePoints(line);
+      const next: DashedLinePoint[] = raw.map((rp, i) => ({
+        x: eff[i]?.x ?? rp.x,
+        y: eff[i]?.y ?? rp.y,
+        anchor:
+          rp.anchor ??
+          stagePctToMediaAnchor(eff[i]?.x ?? rp.x, eff[i]?.y ?? rp.y, mtRef.current, mediaAspect),
+      }));
+      const nx = clampPct(x, 1, 99);
+      const ny = clampPct(y, 1, 99);
+      next.splice(afterIndex + 1, 0, {
+        x: nx,
+        y: ny,
+        anchor: stagePctToMediaAnchor(nx, ny, mtRef.current, mediaAspect),
+      });
+      onUpdateDashedLineRef.current(line.id, buildDashedLinePatchFromPoints(next));
+      setSelectedLineId(line.id);
+    },
+    [mediaAspect]
+  );
+
+  const removeDashedLineVertex = useCallback(
+    (line: DashedLineAnnotation, index: number) => {
+      const eff = getEffectiveDashedLinePoints(line, mtRef.current, mediaAspect);
+      if (eff.length <= 2) return;
+      const raw = getDashedLinePoints(line);
+      const next: DashedLinePoint[] = raw
+        .map((rp, i) => ({
+          x: eff[i]?.x ?? rp.x,
+          y: eff[i]?.y ?? rp.y,
+          anchor:
+            rp.anchor ??
+            stagePctToMediaAnchor(eff[i]?.x ?? rp.x, eff[i]?.y ?? rp.y, mtRef.current, mediaAspect),
+        }))
+        .filter((_, i) => i !== index);
+      if (next.length < 2) return;
+      onUpdateDashedLineRef.current(line.id, buildDashedLinePatchFromPoints(next));
+    },
+    [mediaAspect]
+  );
+
+  const beginTextBoxDrag = useCallback(
+    (startX: number, startY: number, tb: TextBoxAnnotation) => {
+      lineDrawCleanupRef.current?.();
+      const rawStart = clientToStagePct(startX, startY);
+      if (!rawStart) return;
+      const offsetX = tb.x - rawStart.x;
+      const offsetY = tb.y - rawStart.y;
+      let moved = false;
+      setSelectedTextId(tb.id);
+      setSelectedLineId(null);
+
+      const apply = (cx: number, cy: number) => {
+        if (!moved && Math.hypot(cx - startX, cy - startY) < 4) return;
+        moved = true;
+        const pt = clientToStagePct(cx, cy);
+        if (!pt) return;
+        onUpdateTextBoxRef.current(tb.id, {
+          x: clampPct(pt.x + offsetX, 3, 97),
+          y: clampPct(pt.y + offsetY, 4, 96),
+        });
+      };
+      const onPointerMove = (ev: PointerEvent) => {
+        ev.preventDefault();
+        apply(ev.clientX, ev.clientY);
+      };
+      const onTouchMove = (ev: TouchEvent) => {
+        const t = ev.touches[0];
+        if (!t) return;
+        ev.preventDefault();
+        apply(t.clientX, t.clientY);
+      };
+      const cleanup = (fromRelease = false) => {
+        window.removeEventListener('pointermove', onPointerMove, true);
+        window.removeEventListener('touchmove', onTouchMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('touchend', onUp, true);
+        window.removeEventListener('blur', onBlur);
+        lineDrawCleanupRef.current = null;
+        if (fromRelease && !moved) {
+          setTimingPopupMarkerId(null);
+          setActiveLinePopupId(null);
+          setActiveTextPopupId(tb.id);
+        }
+      };
+      const onUp = () => cleanup(true);
+      const onBlur = () => cleanup(false);
+      lineDrawCleanupRef.current = () => cleanup(false);
+      window.addEventListener('pointermove', onPointerMove, { capture: true, passive: false });
+      window.addEventListener('touchmove', onTouchMove, { capture: true, passive: false });
+      window.addEventListener('pointerup', onUp, true);
+      window.addEventListener('touchend', onUp, true);
+      window.addEventListener('blur', onBlur);
+    },
+    [clientToStagePct]
+  );
+
+  const handleQuickAddTextBox = useCallback(() => {
+    const center = unprojectPointFromCamera(50, 44, zoomCamRef.current);
+    const added = onAddTextBox(center.x, center.y);
+    setSelectedTextId(added.id);
+    setSelectedLineId(null);
+    setTimingPopupMarkerId(null);
+    setActiveLinePopupId(null);
+    setActiveTextPopupId(added.id);
+    setIsDrawingLineMode(false);
+  }, [onAddTextBox]);
+
   const handleZoomStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (isDrawingLineMode) return;
     if (!isPlacementMode) {
       if (timingPopupMarkerId) setTimingPopupMarkerId(null);
+      if (selectedLineId) setSelectedLineId(null);
       return;
     }
     const raw = clientToStagePct(e.clientX, e.clientY);
@@ -1004,6 +1385,57 @@ export function SplitStage({
             <span className="hidden sm:inline">แทรกรูป/วิดีโอ</span>
           </button>
 
+          <button
+            type="button"
+            onClick={handleQuickAddTextBox}
+            title="เพิ่มกล่องข้อความบนภาพ"
+            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-slate-700 bg-slate-900/90 text-xs font-medium text-slate-200 hover:border-amber-400/70 hover:text-amber-200 cursor-pointer whitespace-nowrap"
+          >
+            <Type className="w-3.5 h-3.5 text-amber-400" />
+            <span className="hidden md:inline">ข้อความ</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (isDrawingLineMode) {
+                setIsDrawingLineMode(false);
+                setDraftPoints([]);
+                setDraftCursor(null);
+                setAppendingLineId(null);
+                return;
+              }
+              if (isPlacementMode) onTogglePlacementMode();
+              setTimingPopupMarkerId(null);
+              setActiveTextPopupId(null);
+              setActiveLinePopupId(null);
+              setDraftPoints([]);
+              setDraftCursor(null);
+              setAppendingLineId(null);
+              setIsDrawingLineMode(true);
+            }}
+            title="ลากเส้นปะบนภาพ"
+            className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border text-xs font-medium cursor-pointer whitespace-nowrap ${
+              isDrawingLineMode
+                ? 'border-cyan-400 bg-cyan-500 text-slate-950 font-semibold'
+                : 'border-slate-700 bg-slate-900/90 text-slate-200 hover:border-cyan-400/70 hover:text-cyan-200'
+            }`}
+          >
+            <svg viewBox="0 0 18 18" className="w-3.5 h-3.5 shrink-0" aria-hidden="true">
+              <line
+                x1="2"
+                y1="14"
+                x2="16"
+                y2="4"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeDasharray="3.5 3"
+              />
+            </svg>
+            <span className="hidden md:inline">{isDrawingLineMode ? 'ยกเลิกเส้น' : 'เส้นปะ'}</span>
+          </button>
+
           <div ref={addMenuRef} className="relative">
             <button
               type="button"
@@ -1068,6 +1500,47 @@ export function SplitStage({
                     <Plus className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
                     เพิ่มทันทีตรงกลางภาพ
                   </button>
+                  <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAddMenuOpen(false);
+                        handleQuickAddTextBox();
+                      }}
+                      className="flex items-center justify-center gap-1.5 px-2 py-2 rounded-lg bg-slate-900 border border-slate-700 text-amber-200 font-medium text-xs hover:bg-slate-800 cursor-pointer"
+                    >
+                      <Type className="w-3.5 h-3.5" />
+                      กล่องข้อความ
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsAddMenuOpen(false);
+                        setTimingPopupMarkerId(null);
+                        setActiveTextPopupId(null);
+                        setActiveLinePopupId(null);
+                        setDraftPoints([]);
+                        setDraftCursor(null);
+                        setAppendingLineId(null);
+                        setIsDrawingLineMode(true);
+                      }}
+                      className="flex items-center justify-center gap-1.5 px-2 py-2 rounded-lg bg-slate-900 border border-slate-700 text-cyan-200 font-medium text-xs hover:bg-slate-800 cursor-pointer"
+                    >
+                      <svg viewBox="0 0 18 18" className="w-3.5 h-3.5 shrink-0" aria-hidden="true">
+                        <line
+                          x1="2"
+                          y1="14"
+                          x2="16"
+                          y2="4"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeDasharray="3.5 3"
+                        />
+                      </svg>
+                      ลากเส้นปะ
+                    </button>
+                  </div>
                 </div>
                 <div className="pt-2 border-t border-slate-800 space-y-1.5">
                   <div className="flex items-center justify-between px-1 text-[11px]">
@@ -1739,9 +2212,18 @@ export function SplitStage({
             <div
               ref={zoomStageRef}
               onClick={handleZoomStageClick}
-              onPointerDown={beginRightPanMouse}
+              onPointerDown={(e) => {
+                if (isDrawingLineMode) {
+                  if (e.pointerType === 'mouse' && e.button !== 0) return;
+                  e.stopPropagation();
+                  e.preventDefault();
+                  beginNewDashedLineDraw(e.clientX, e.clientY);
+                  return;
+                }
+                beginRightPanMouse(e);
+              }}
               className={`relative w-full h-full flex items-center justify-center rounded overflow-hidden bg-[#090D14] border select-none touch-none ${
-                isPlacementMode
+                isPlacementMode || isDrawingLineMode
                   ? 'border-cyan-400 cursor-crosshair ring-1 ring-cyan-400/50'
                   : isPanningRight
                     ? 'border-cyan-400 cursor-grabbing'
@@ -1764,8 +2246,8 @@ export function SplitStage({
                 </div>
               )}
 
-              {/* Placement hint banner inside zoom view */}
-              {isPlacementMode && (
+              {/* Placement / Multi-point Dashed Line hint banner inside zoom view */}
+              {(isPlacementMode || isDrawingLineMode) && (
                 <div
                   className={`absolute left-1/2 -translate-x-1/2 z-40 px-3 py-1 rounded-full bg-cyan-500 text-slate-950 text-[11px] font-bold shadow-lg pointer-events-none whitespace-nowrap ${
                     project.showTitleOverlay !== false && (project.title || project.subtitle)
@@ -1773,12 +2255,151 @@ export function SplitStage({
                       : 'top-2'
                   }`}
                 >
-                  แตะตำแหน่งบนภาพซูมเพื่อปักจุดวัด
+                  {isDrawingLineMode
+                    ? appendingLineId
+                      ? 'แตะภาพเพื่อต่อจุดเส้นปะเพิ่ม · กด "เสร็จสิ้น" เมื่อครบ'
+                      : draftPoints.length === 0
+                        ? 'แตะภาพเพื่อวางจุดที่ 1 (วางได้หลายจุด)'
+                        : draftPoints.length === 1
+                          ? 'แตะภาพเพื่อวางจุดที่ 2 (วางต่อเนื่องได้หลายจุด)'
+                          : `วางแล้ว ${draftPoints.length} จุด · แตะเพิ่มจุดหรือกด "เสร็จสิ้น"`
+                    : 'แตะตำแหน่งบนภาพซูมเพื่อปักจุดวัด'}
                 </div>
               )}
 
+              {/* Floating Multi-point Dashed Line Drawing Action Bar */}
+              {isDrawingLineMode && (
+                <div
+                  data-marker-interactive="true"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute bottom-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#0B0F17]/95 backdrop-blur-md border border-cyan-500/70 shadow-2xl max-w-[calc(100%-16px)]"
+                >
+                  {!appendingLineId && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={draftPoints.length === 0}
+                        onClick={() => setDraftPoints((prev) => prev.slice(0, -1))}
+                        className="h-8 px-2.5 rounded-full bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-slate-100 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      >
+                        <Undo2 className="w-3.5 h-3.5" />
+                        ย้อนกลับ
+                      </button>
+                      <button
+                        type="button"
+                        disabled={draftPoints.length === 0}
+                        onClick={() => setDraftPoints([])}
+                        title="ลบจุดทั้งหมดที่ลากไว้"
+                        className="h-8 w-8 rounded-full bg-rose-500/20 hover:bg-rose-500/35 border border-rose-500/40 disabled:opacity-35 text-rose-300 inline-flex items-center justify-center cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsDrawingLineMode(false);
+                      setDraftPoints([]);
+                      setDraftCursor(null);
+                      setAppendingLineId(null);
+                    }}
+                    className="h-8 px-2.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-medium cursor-pointer whitespace-nowrap"
+                  >
+                    {appendingLineId ? 'ปิด' : 'ยกเลิก'}
+                  </button>
+                  {!appendingLineId ? (
+                    <button
+                      type="button"
+                      disabled={draftPoints.length < 2}
+                      onClick={() => commitDraftDashedLine()}
+                      className="h-8 px-3 rounded-full bg-cyan-500 hover:bg-cyan-400 disabled:opacity-35 text-slate-950 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      เสร็จสิ้น ({draftPoints.length})
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsDrawingLineMode(false);
+                        setAppendingLineId(null);
+                      }}
+                      className="h-8 px-3 rounded-full bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      เสร็จสิ้น
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Quick Action Bar for Selected Dashed Line (when paused & not drawing) */}
+              {!isPlaying && !isDrawingLineMode && !isPlacementMode && selectedLineId && (() => {
+                const selLine = (project.dashedLines ?? []).find((l) => l.id === selectedLineId);
+                if (!selLine) return null;
+                const selPts = getEffectiveDashedLinePoints(selLine, mt, mediaAspect);
+                return (
+                  <div
+                    data-marker-interactive="true"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute bottom-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#0B0F17]/95 backdrop-blur-md border border-slate-600 shadow-2xl max-w-[calc(100%-16px)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAppendingLineId(selLine.id);
+                        setDraftPoints([]);
+                        setIsDrawingLineMode(true);
+                      }}
+                      className="h-8 px-2.5 rounded-full bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/50 text-cyan-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      ต่อจุด ({selPts.length})
+                    </button>
+                    {selPts.length > 2 && (
+                      <button
+                        type="button"
+                        onClick={() => removeDashedLineVertex(selLine, selPts.length - 1)}
+                        title="ลบจุดล่าสุดของเส้นปะ"
+                        className="h-8 px-2.5 rounded-full bg-slate-800 hover:bg-slate-700 text-amber-200 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      >
+                        <Undo2 className="w-3.5 h-3.5" />
+                        ลบจุดท้าย
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTimingPopupMarkerId(null);
+                        setActiveTextPopupId(null);
+                        setActiveLinePopupId(selLine.id);
+                      }}
+                      className="h-8 px-2.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-100 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <SlidersHorizontal className="w-3 h-3" />
+                      ตั้งค่า
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDeleteDashedLine(selLine.id);
+                        setSelectedLineId(null);
+                        setActiveLinePopupId(null);
+                      }}
+                      title="ลบเส้นปะนี้"
+                      className="h-8 w-8 rounded-full bg-rose-500/20 hover:bg-rose-500/35 border border-rose-500/45 text-rose-300 inline-flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })()}
+
               {/* Friendly blank-start action button when 0 markers exist */}
-              {orderedMarkers.length === 0 && !isPlacementMode && (
+              {orderedMarkers.length === 0 && !isPlacementMode && !isDrawingLineMode && !selectedLineId && (
                 <button
                   type="button"
                   data-marker-interactive="true"
@@ -1861,16 +2482,43 @@ export function SplitStage({
                   const style: MarkerPointerStyle = m.markerStyle ?? DEFAULT_MARKER_STYLE;
                   const mSize = Math.max(0.35, Math.min(2.0, m.markerSize ?? DEFAULT_MARKER_SIZE));
                   const cScale = Math.max(0.45, Math.min(1.5, m.calloutScale ?? DEFAULT_CALLOUT_SCALE));
-                  const startPad = project.calloutStyle === 'circle' ? 30 * cScale : 12;
+                  let shaftAnchorX = pLbl.x;
+                  let shaftAnchorY = pLbl.y;
+                  let startPad = project.calloutStyle === 'circle' ? 30 * cScale : 12;
+                  if (m.insetMedia) {
+                    const { width: iw, height: ih } = computeInsetBoxSize(
+                      m.insetMedia.aspect,
+                      m.insetMedia.scale
+                    );
+                    const oxPx = (Number.isFinite(m.insetMedia.offsetX) ? (m.insetMedia.offsetX as number) : 0) * cScale;
+                    const oyPx = (Number.isFinite(m.insetMedia.offsetY) ? (m.insetMedia.offsetY as number) : 0) * cScale;
+                    const boxWpx = iw * cScale;
+                    const boxHpx = ih * cScale;
+                    const stageWpx = Math.max(120, canonicalZoomRef.current?.clientWidth || zoomContainerSize.w || 640);
+                    const stageHpx = Math.max(80, canonicalZoomRef.current?.clientHeight || zoomContainerSize.h || 360);
+                    const cxPct = pLbl.x + (oxPx / stageWpx) * 100;
+                    const cyPct = pLbl.y + (oyPx / stageHpx) * 100;
+                    const edge = getRectEdgePoint(
+                      cxPct,
+                      cyPct,
+                      (boxWpx / 2 / stageWpx) * 100,
+                      (boxHpx / 2 / stageHpx) * 100,
+                      pTip.x,
+                      pTip.y
+                    );
+                    shaftAnchorX = edge.x;
+                    shaftAnchorY = edge.y;
+                    startPad = 0;
+                  }
                   const endPad = getEndPad(style, mSize);
-                  const seg = getShaftSegment(pLbl.x, pLbl.y, pTip.x, pTip.y, startPad, endPad);
+                  const seg = getShaftSegment(shaftAnchorX, shaftAnchorY, pTip.x, pTip.y, startPad, endPad);
                   const strokeW = Math.max(1.2, 2.5 * Math.min(1.4, Math.max(0.5, mSize)));
 
                   return (
                     <g key={`zm-arr-${m.id}`} style={{ opacity: isVisibleNow ? 1 : 0.78 }}>
                       {seg && (
                         <>
-                          {!isPlacementMode && (
+                          {!isPlacementMode && !isDrawingLineMode && (
                             <line
                               data-marker-interactive="true"
                               x1={seg.sx}
@@ -1915,8 +2563,8 @@ export function SplitStage({
                           points={computeArrowPolygonPoints(
                             pTip.x,
                             pTip.y,
-                            pLbl.x,
-                            pLbl.y,
+                            shaftAnchorX,
+                            shaftAnchorY,
                             style,
                             mSize
                           )}
@@ -1925,7 +2573,7 @@ export function SplitStage({
                           strokeWidth={Math.max(1, 1.8 * Math.min(1.2, mSize))}
                           strokeLinejoin="round"
                           style={{
-                            pointerEvents: isPlacementMode ? 'none' : 'all',
+                            pointerEvents: isPlacementMode || isDrawingLineMode ? 'none' : 'all',
                             cursor: 'move',
                           }}
                           onPointerDown={(e) => {
@@ -1938,6 +2586,196 @@ export function SplitStage({
                     </g>
                   );
                 })}
+
+                {/* User-drawn Multi-Point Dashed Lines (media-locked & freely movable) */}
+                {(project.dashedLines ?? []).map((line) => {
+                  const isVis = isAnnotationVisibleAt(
+                    line.appearTime,
+                    line.displayDuration,
+                    currentTime,
+                    project.duration
+                  );
+                  const isSel = selectedLineId === line.id || activeLinePopupId === line.id;
+                  if (!isVis && !(!isPlaying && isSel)) return null;
+                  const effPts = getEffectiveDashedLinePoints(line, mt, mediaAspect);
+                  if (effPts.length < 2) return null;
+                  const projPts = effPts.map((pt) => {
+                    const pb = projectPointToCamera(pt.x, pt.y, zoomCam);
+                    return rotateViewportPoint(pb.x, pb.y, rightViewRot, 16 / 9);
+                  });
+                  const svgPts = projPts.map((p) => ({
+                    sx: (p.x / 100) * SVG_W,
+                    sy: (p.y / 100) * SVG_H,
+                  }));
+                  const polyStr = svgPts.map((p) => `${p.sx},${p.sy}`).join(' ');
+                  const pPrev = projPts[projPts.length - 2];
+                  const pLast = projPts[projPts.length - 1];
+                  const dashArr = `${Math.max(2, line.dashLength * 1.4)} ${Math.max(2, line.gapLength * 1.4)}`;
+                  const sw = Math.max(1.5, line.strokeWidth * 1.2);
+                  return (
+                    <g key={`dl-${line.id}`} style={{ opacity: isVis ? 1 : 0.72 }}>
+                      {!isPlacementMode && !isDrawingLineMode && (
+                        <polyline
+                          data-marker-interactive="true"
+                          points={polyStr}
+                          fill="none"
+                          stroke="transparent"
+                          strokeWidth={24}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          style={{ pointerEvents: 'stroke', cursor: 'grab' }}
+                          onPointerDown={(e) => {
+                            if (e.pointerType === 'mouse' && e.button !== 0) return;
+                            e.stopPropagation();
+                            beginDashedLineDrag(e.clientX, e.clientY, line, 'move');
+                          }}
+                        />
+                      )}
+                      <polyline
+                        points={polyStr}
+                        fill="none"
+                        stroke="rgba(9,13,20,0.65)"
+                        strokeWidth={sw + 2.4}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeDasharray={dashArr}
+                      />
+                      <polyline
+                        points={polyStr}
+                        fill="none"
+                        stroke={line.color}
+                        strokeWidth={sw}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeDasharray={dashArr}
+                      />
+                      {line.arrowEnd && (
+                        <polygon
+                          points={computeArrowPolygonPoints(
+                            pLast.x,
+                            pLast.y,
+                            pPrev.x,
+                            pPrev.y,
+                            'triangle',
+                            Math.max(0.7, Math.min(1.6, line.strokeWidth / 3.2))
+                          )}
+                          fill={line.color}
+                          stroke="#0B0F17"
+                          strokeWidth={1.6}
+                          strokeLinejoin="round"
+                        />
+                      )}
+                      {!isPlaying && isSel && !isPlacementMode && !isDrawingLineMode && (
+                        <>
+                          {/* Midpoint '+' handles to insert new vertices along any segment */}
+                          {effPts.slice(0, -1).map((ptA, idx) => {
+                            const ptB = effPts[idx + 1];
+                            const midX = (ptA.x + ptB.x) / 2;
+                            const midY = (ptA.y + ptB.y) / 2;
+                            const spA = svgPts[idx];
+                            const spB = svgPts[idx + 1];
+                            const msx = (spA.sx + spB.sx) / 2;
+                            const msy = (spA.sy + spB.sy) / 2;
+                            return (
+                              <g
+                                key={`dl-mid-${line.id}-${idx}`}
+                                data-marker-interactive="true"
+                                style={{ pointerEvents: 'all', cursor: 'copy' }}
+                                onPointerDown={(e) => {
+                                  if (e.pointerType === 'mouse' && e.button !== 0) return;
+                                  e.stopPropagation();
+                                  insertDashedLineVertex(line, idx, midX, midY);
+                                }}
+                              >
+                                <circle cx={msx} cy={msy} r={10} fill="transparent" />
+                                <circle
+                                  cx={msx}
+                                  cy={msy}
+                                  r={5.5}
+                                  fill="#090D14"
+                                  stroke="#94A3B8"
+                                  strokeWidth={1.6}
+                                />
+                                <line x1={msx - 2.8} y1={msy} x2={msx + 2.8} y2={msy} stroke="#E2E8F0" strokeWidth={1.4} />
+                                <line x1={msx} y1={msy - 2.8} x2={msx} y2={msy + 2.8} stroke="#E2E8F0" strokeWidth={1.4} />
+                              </g>
+                            );
+                          })}
+                          {/* Draggable vertex handles for every point */}
+                          {svgPts.map((sp, idx) => {
+                            const isEnd = idx === svgPts.length - 1;
+                            const isStart = idx === 0;
+                            return (
+                              <circle
+                                key={`dl-v-${line.id}-${idx}`}
+                                data-marker-interactive="true"
+                                cx={sp.sx}
+                                cy={sp.sy}
+                                r={isStart || isEnd ? 9 : 7.5}
+                                fill={isEnd ? line.color : '#090D14'}
+                                stroke={line.color}
+                                strokeWidth={2.5}
+                                style={{ pointerEvents: 'all', cursor: 'move' }}
+                                onPointerDown={(e) => {
+                                  if (e.pointerType === 'mouse' && e.button !== 0) return;
+                                  e.stopPropagation();
+                                  beginDashedLineDrag(e.clientX, e.clientY, line, 'vertex', idx);
+                                }}
+                              />
+                            );
+                          })}
+                        </>
+                      )}
+                    </g>
+                  );
+                })}
+
+                {/* Live multi-point draft preview while drawing (or appending) */}
+                {isDrawingLineMode && (() => {
+                  const basePts: Array<{ x: number; y: number }> = appendingLineId
+                    ? (() => {
+                        const target = (project.dashedLines ?? []).find((l) => l.id === appendingLineId);
+                        return target
+                          ? getEffectiveDashedLinePoints(target, mt, mediaAspect).slice(-1)
+                          : [];
+                      })()
+                    : draftPoints;
+                  const allPts = draftCursor ? [...basePts, draftCursor] : basePts;
+                  if (allPts.length === 0) return null;
+                  const proj = allPts.map((pt) => {
+                    const pb = projectPointToCamera(pt.x, pt.y, zoomCam);
+                    return rotateViewportPoint(pb.x, pb.y, rightViewRot, 16 / 9);
+                  });
+                  const polyStr = proj
+                    .map((p) => `${(p.x / 100) * SVG_W},${(p.y / 100) * SVG_H}`)
+                    .join(' ');
+                  return (
+                    <g style={{ pointerEvents: 'none' }}>
+                      {proj.length >= 2 && (
+                        <polyline
+                          points={polyStr}
+                          fill="none"
+                          stroke="#22D3EE"
+                          strokeWidth={4}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          strokeDasharray="12 8"
+                        />
+                      )}
+                      {proj.map((p, idx) => (
+                        <circle
+                          key={`draft-pt-${idx}`}
+                          cx={(p.x / 100) * SVG_W}
+                          cy={(p.y / 100) * SVG_H}
+                          r={idx === proj.length - 1 && draftCursor ? 6 : 7.5}
+                          fill={idx === proj.length - 1 && draftCursor ? 'rgba(34,211,238,0.45)' : '#22D3EE'}
+                          stroke="#090D14"
+                          strokeWidth={2}
+                        />
+                      ))}
+                    </g>
+                  );
+                })()}
               </svg>
 
               {/* Draggable Pointer Tips & Readout Circles/Cards inside RIGHT Zoom View */}
@@ -2059,7 +2897,7 @@ export function SplitStage({
                       </div>
                     </div>
 
-                    {/* Measurement Circle or Full Card */}
+                    {/* Measurement Circle/Card OR Centered Inset Media (hide circle/card when photo/video is inserted) */}
                     <div
                       className={`absolute ${isEditing || isSelected ? 'z-30' : 'z-20'}`}
                       style={{ left: `${pLbl.x}%`, top: `${pLbl.y}%` }}
@@ -2071,7 +2909,7 @@ export function SplitStage({
                           transformOrigin: 'center center',
                         }}
                       >
-                        {project.calloutStyle === 'circle' ? (
+                        {!marker.insetMedia && (project.calloutStyle === 'circle' ? (
                           <div
                             data-marker-interactive="true"
                             onPointerDown={(e) => {
@@ -2202,20 +3040,18 @@ export function SplitStage({
                               </div>
                             )}
                           </div>
-                        )}
+                        ))}
                         {marker.insetMedia && (
                           <InsetMediaFrame
                             inset={marker.insetMedia}
                             color={marker.color}
                             isSelected={isSelected}
                             isPlaying={isPlaying}
-                            interactive={!isPlacementMode}
+                            interactive={!isPlacementMode && !isDrawingLineMode}
                             parentScale={cScale}
-                            baseOffsetY={
-                              project.calloutStyle === 'circle'
-                                ? (isLatest ? 37 : 33) + 8
-                                : (40 + (marker.waveform !== 'none' ? 14 : 0)) + 8
-                            }
+                            centered={true}
+                            seqBadge={seqNum}
+                            baseOffsetY={0}
                             onSelect={() => onSelectMarker(marker.id)}
                             onUpdate={(patch) => onUpdateInsetMedia(marker.id, patch)}
                             onOpenEditor={() => {
@@ -2226,6 +3062,53 @@ export function SplitStage({
                         )}
                       </div>
                     </div>
+                  </div>
+                );
+              })}
+
+              {/* Draggable User Text Boxes */}
+              {(project.textBoxes ?? []).map((tb) => {
+                const isVis = isAnnotationVisibleAt(
+                  tb.appearTime,
+                  tb.displayDuration,
+                  currentTime,
+                  project.duration
+                );
+                const isSel = selectedTextId === tb.id || activeTextPopupId === tb.id;
+                if (!isVis && !(!isPlaying && isSel)) return null;
+                const pBase = projectPointToCamera(tb.x, tb.y, zoomCam);
+                const p = rotateViewportPoint(pBase.x, pBase.y, rightViewRot, 16 / 9);
+                const bgFill =
+                  tb.bgColor && tb.bgColor !== 'transparent'
+                    ? hexToRgba(tb.bgColor, tb.bgOpacity ?? 0.78)
+                    : 'transparent';
+                return (
+                  <div
+                    key={`tb-${tb.id}`}
+                    data-marker-interactive="true"
+                    onPointerDown={(e) => {
+                      if (isPlacementMode || isDrawingLineMode) return;
+                      if (e.pointerType === 'mouse' && e.button !== 0) return;
+                      e.stopPropagation();
+                      beginTextBoxDrag(e.clientX, e.clientY, tb);
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    style={{
+                      left: `${p.x}%`,
+                      top: `${p.y}%`,
+                      opacity: isVis ? 1 : 0.72,
+                      color: tb.color,
+                      backgroundColor: bgFill,
+                      fontSize: `${Math.max(10, Math.round(tb.fontSize * 0.75))}px`,
+                      fontWeight: tb.bold ? 700 : 500,
+                      borderColor: isSel ? '#FFFFFF' : tb.border ? tb.color : 'transparent',
+                    }}
+                    title="ลากเพื่อย้ายกล่องข้อความ · แตะเพื่อแก้ไข"
+                    className={`absolute -translate-x-1/2 -translate-y-1/2 z-30 px-2.5 py-1 rounded-md max-w-[72%] whitespace-pre-wrap text-center leading-snug select-none touch-none shadow-lg ${
+                      isSel ? 'border-2 ring-2 ring-amber-400/60' : tb.border ? 'border' : 'border border-transparent'
+                    } ${isPlacementMode || isDrawingLineMode ? 'pointer-events-none' : 'cursor-grab active:cursor-grabbing'}`}
+                  >
+                    {tb.text || 'ข้อความ'}
                   </div>
                 );
               })}
@@ -2337,58 +3220,69 @@ export function SplitStage({
           return (
             <div
               data-marker-interactive="true"
-              onClick={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setTimingPopupMarkerId(null);
+              }}
               onPointerDown={(e) => e.stopPropagation()}
-              className="absolute right-2 sm:right-3 bottom-12 sm:bottom-14 z-50 w-[min(350px,calc(100%-16px))] max-h-[68%] overflow-y-auto rounded-xl bg-[#0D121C]/96 backdrop-blur-md border border-slate-700/90 shadow-2xl p-3 space-y-2.5"
+              className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-[2px] p-0 sm:p-4"
             >
-              {/* Popup Header + Quick Filter Lock Toggle */}
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span
-                    className="w-5 h-5 rounded-full flex items-center justify-center font-mono text-[10px] font-bold text-slate-950 shrink-0"
-                    style={{ backgroundColor: popupMarker.color }}
-                  >
-                    {popupSeq}
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-white truncate">
-                      แก้ไขจุดที่ {popupSeq} · {popupMarker.label}
-                    </div>
-                    <div className="font-mono text-[10px] text-amber-300 tabular-nums">
-                      {popupMarker.appearTime.toFixed(1)}วิ → {endSec.toFixed(1)}วิ ({curDur.toFixed(1)}วิ)
+              <div
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+                className="w-full sm:max-w-[420px] max-h-[88dvh] flex flex-col rounded-t-2xl sm:rounded-2xl bg-[#0D121C] border border-slate-700/90 shadow-2xl overflow-hidden"
+              >
+                {/* Pinned Header */}
+                <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-800 shrink-0 bg-[#0D121C]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="w-6 h-6 rounded-full flex items-center justify-center font-mono text-[11px] font-bold text-slate-950 shrink-0"
+                      style={{ backgroundColor: popupMarker.color }}
+                    >
+                      {popupSeq}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-white truncate">
+                        แก้ไขจุดที่ {popupSeq} · {popupMarker.label}
+                      </div>
+                      <div className="font-mono text-[10px] text-amber-300 tabular-nums">
+                        {popupMarker.appearTime.toFixed(1)}วิ → {endSec.toFixed(1)}วิ ({curDur.toFixed(1)}วิ)
+                      </div>
                     </div>
                   </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFilteredMarkerId(isPopupFiltered ? null : popupMarker.id)
+                      }
+                      title={
+                        isPopupFiltered
+                          ? 'แสดงจุดมาร์คทั้งหมดอีกครั้ง'
+                          : 'กรองซ่อนจุดอื่นชั่วคราวเพื่อแก้เฉพาะจุดนี้'
+                      }
+                      className={`h-8 px-2.5 rounded-lg inline-flex items-center gap-1 text-[11px] font-medium border cursor-pointer ${
+                        isPopupFiltered
+                          ? 'bg-amber-500/20 border-amber-400/70 text-amber-200'
+                          : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      <Filter className="w-3.5 h-3.5" />
+                      {isPopupFiltered ? 'เฉพาะจุดนี้' : 'กรอง'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTimingPopupMarkerId(null)}
+                      aria-label="ปิดหน้าต่างแก้ไข"
+                      className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 inline-flex items-center justify-center text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setFilteredMarkerId(isPopupFiltered ? null : popupMarker.id)
-                    }
-                    title={
-                      isPopupFiltered
-                        ? 'แสดงจุดมาร์คทั้งหมดอีกครั้ง'
-                        : 'กรองซ่อนจุดอื่นชั่วคราวเพื่อแก้เฉพาะจุดนี้'
-                    }
-                    className={`h-6 px-1.5 rounded-lg inline-flex items-center gap-1 text-[10px] font-medium border cursor-pointer ${
-                      isPopupFiltered
-                        ? 'bg-amber-500/20 border-amber-400/70 text-amber-200'
-                        : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    <Filter className="w-3 h-3" />
-                    {isPopupFiltered ? 'เฉพาะจุดนี้' : 'กรอง'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTimingPopupMarkerId(null)}
-                    aria-label="ปิดหน้าต่างแก้ไข"
-                    className="w-6 h-6 rounded-lg bg-slate-800 hover:bg-slate-700 inline-flex items-center justify-center text-slate-300 hover:text-white cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
+
+                {/* Scrollable Body */}
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3.5 space-y-3">
 
               {/* 1. Measurement Value & Unit Input */}
               <div className="rounded-lg bg-[#090D14] border border-slate-800 p-2 space-y-1">
@@ -2535,6 +3429,9 @@ export function SplitStage({
                         </button>
                       )}
                     </div>
+                    <p className="text-[10px] text-emerald-300/90 leading-snug">
+                      เมื่อแทรกรูป/วิดีโอ ระบบจะซ่อนวงกลมผลวัดอัตโนมัติ
+                    </p>
                   </div>
                 ) : (
                   <button
@@ -2557,7 +3454,7 @@ export function SplitStage({
                   <button
                     type="button"
                     onClick={() => setPopupEditPart('tip')}
-                    className={`h-6 rounded text-[10px] font-semibold cursor-pointer transition-colors ${
+                    className={`h-7 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
                       popupEditPart === 'tip'
                         ? 'bg-cyan-500 text-slate-950'
                         : 'text-slate-300 hover:text-white'
@@ -2568,13 +3465,13 @@ export function SplitStage({
                   <button
                     type="button"
                     onClick={() => setPopupEditPart('label')}
-                    className={`h-6 rounded text-[10px] font-semibold cursor-pointer transition-colors ${
+                    className={`h-7 rounded text-[11px] font-semibold cursor-pointer transition-colors ${
                       popupEditPart === 'label'
                         ? 'bg-amber-500 text-slate-950'
                         : 'text-slate-300 hover:text-white'
                     }`}
                   >
-                    เลื่อนวงกลมผลวัด
+                    {popupMarker.insetMedia ? 'เลื่อนรูป/วิดีโอ' : 'เลื่อนวงกลมผลวัด'}
                   </button>
                 </div>
 
@@ -2782,30 +3679,519 @@ export function SplitStage({
                 </div>
               </div>
 
-              {/* Actions */}
-              <div className="flex items-center gap-2 pt-1.5 border-t border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTimingPopupMarkerId(null);
-                    onTestMarkerZoom(popupMarker.id);
-                  }}
-                  className="flex-1 h-8 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                  ทดสอบจุดนี้
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTimingPopupMarkerId(null);
-                    onOpenMenu();
-                  }}
-                  className="h-8 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
-                >
-                  <SlidersHorizontal className="w-3 h-3" />
-                  ตั้งค่าละเอียด
-                </button>
+                </div>
+
+                {/* Pinned Footer Actions */}
+                <div className="flex items-center gap-2 px-4 py-3 border-t border-slate-800 shrink-0 bg-[#0D121C]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTimingPopupMarkerId(null);
+                      onTestMarkerZoom(popupMarker.id);
+                    }}
+                    className="flex-1 h-10 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    ทดสอบจุดนี้
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTimingPopupMarkerId(null);
+                      onOpenMenu();
+                    }}
+                    className="h-10 px-3.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    ตั้งค่าละเอียด
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Text Box Editor Bottom Sheet */}
+        {(() => {
+          const tb = activeTextPopupId
+            ? (project.textBoxes ?? []).find((t) => t.id === activeTextPopupId) ?? null
+            : null;
+          if (!tb) return null;
+          const maxAppear = Math.max(0, Number((project.duration - 0.5).toFixed(1)));
+          const maxDur = Math.max(0.5, Number((project.duration - tb.appearTime).toFixed(1)));
+          const curDur = Math.max(0.5, Math.min(maxDur, tb.displayDuration));
+          return (
+            <div
+              data-marker-interactive="true"
+              onClick={() => setActiveTextPopupId(null)}
+              onPointerDown={(e) => e.stopPropagation()}
+              className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-[2px] p-0 sm:p-4"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full sm:max-w-[400px] max-h-[88dvh] flex flex-col rounded-t-2xl sm:rounded-2xl bg-[#0D121C] border border-slate-700 shadow-2xl overflow-hidden"
+              >
+                <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-800 shrink-0">
+                  <div className="flex items-center gap-2">
+                    <Type className="w-4 h-4 text-amber-400" />
+                    <span className="text-sm font-semibold text-white">แก้ไขกล่องข้อความ</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTextPopupId(null)}
+                    aria-label="ปิดหน้าต่างแก้ไขข้อความ"
+                    className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 inline-flex items-center justify-center text-slate-300 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-3.5">
+                  <div className="space-y-1">
+                    <label className="block text-[11px] text-slate-400">ข้อความ</label>
+                    <textarea
+                      rows={2}
+                      value={tb.text}
+                      onChange={(e) => onUpdateTextBox(tb.id, { text: e.target.value })}
+                      placeholder="พิมพ์ข้อความอธิบาย..."
+                      className="w-full rounded-lg bg-[#090D14] border border-slate-700 focus:border-amber-400 focus:outline-none px-3 py-2 text-sm text-white resize-none"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-slate-400">ขนาดตัวอักษร</span>
+                      <span className="font-mono text-amber-300 font-semibold">{tb.fontSize} px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={12}
+                      max={48}
+                      step={1}
+                      value={tb.fontSize}
+                      onChange={(e) => onUpdateTextBox(tb.id, { fontSize: Number(e.target.value) })}
+                      className="studio-slider w-full"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <span className="block text-[11px] text-slate-400">สีข้อความ</span>
+                    <div className="flex flex-wrap gap-2">
+                      {ANNOTATION_COLORS.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => onUpdateTextBox(tb.id, { color: hex })}
+                          aria-label={`เลือกสีข้อความ ${hex}`}
+                          className={`w-7 h-7 rounded-full border-2 cursor-pointer ${
+                            tb.color.toUpperCase() === hex.toUpperCase()
+                              ? 'border-white scale-110'
+                              : 'border-slate-700'
+                          }`}
+                          style={{ backgroundColor: hex }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onUpdateTextBox(tb.id, { bold: !tb.bold })}
+                      className={`h-9 rounded-lg border text-xs font-semibold cursor-pointer ${
+                        tb.bold
+                          ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                          : 'bg-[#090D14] border-slate-700 text-slate-300'
+                      }`}
+                    >
+                      ตัวหนา: {tb.bold ? 'เปิด' : 'ปิด'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateTextBox(tb.id, { border: !tb.border })}
+                      className={`h-9 rounded-lg border text-xs font-semibold cursor-pointer ${
+                        tb.border
+                          ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                          : 'bg-[#090D14] border-slate-700 text-slate-300'
+                      }`}
+                    >
+                      เส้นกรอบ: {tb.border ? 'เปิด' : 'ปิด'}
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-slate-400">ความทึบพื้นหลัง</span>
+                      <span className="font-mono text-slate-200">
+                        {Math.round((tb.bgColor === 'transparent' ? 0 : tb.bgOpacity ?? 0.78) * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={tb.bgColor === 'transparent' ? 0 : tb.bgOpacity ?? 0.78}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        onUpdateTextBox(tb.id, {
+                          bgColor: v <= 0.01 ? 'transparent' : '#090D14',
+                          bgOpacity: v,
+                        });
+                      }}
+                      className="studio-slider w-full"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-400">เริ่มที่</span>
+                        <span className="font-mono text-cyan-300">{tb.appearTime.toFixed(1)}วิ</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={maxAppear}
+                        step={0.1}
+                        value={Math.min(maxAppear, tb.appearTime)}
+                        onChange={(e) => onUpdateTextBox(tb.id, { appearTime: Number(e.target.value) })}
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-400">นาน</span>
+                        <span className="font-mono text-amber-300">{curDur.toFixed(1)}วิ</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={maxDur}
+                        step={0.1}
+                        value={curDur}
+                        onChange={(e) =>
+                          onUpdateTextBox(tb.id, { displayDuration: Number(e.target.value) })
+                        }
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 px-4 py-3 border-t border-slate-800 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDeleteTextBox(tb.id);
+                      setActiveTextPopupId(null);
+                      setSelectedTextId(null);
+                    }}
+                    className="h-10 px-3.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    ลบ
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTextPopupId(null)}
+                    className="flex-1 h-10 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs cursor-pointer"
+                  >
+                    เสร็จสิ้น
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Dashed Line Editor Bottom Sheet */}
+        {(() => {
+          const line = activeLinePopupId
+            ? (project.dashedLines ?? []).find((l) => l.id === activeLinePopupId) ?? null
+            : null;
+          if (!line) return null;
+          const maxAppear = Math.max(0, Number((project.duration - 0.5).toFixed(1)));
+          const maxDur = Math.max(0.5, Number((project.duration - line.appearTime).toFixed(1)));
+          const curDur = Math.max(0.5, Math.min(maxDur, line.displayDuration));
+          return (
+            <div
+              data-marker-interactive="true"
+              onClick={() => setActiveLinePopupId(null)}
+              onPointerDown={(e) => e.stopPropagation()}
+              className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-[2px] p-0 sm:p-4"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full sm:max-w-[400px] max-h-[88dvh] flex flex-col rounded-t-2xl sm:rounded-2xl bg-[#0D121C] border border-slate-700 shadow-2xl overflow-hidden"
+              >
+                <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-800 shrink-0">
+                  <div className="flex items-center gap-2">
+                    <svg viewBox="0 0 20 20" className="w-4 h-4 text-cyan-400" aria-hidden="true">
+                      <line
+                        x1="2"
+                        y1="16"
+                        x2="18"
+                        y2="4"
+                        stroke="currentColor"
+                        strokeWidth="2.5"
+                        strokeLinecap="round"
+                        strokeDasharray="4 3"
+                      />
+                    </svg>
+                    <span className="text-sm font-semibold text-white">แก้ไขเส้นปะ</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveLinePopupId(null)}
+                    aria-label="ปิดหน้าต่างแก้ไขเส้นปะ"
+                    className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 inline-flex items-center justify-center text-slate-300 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-3.5">
+                  <div className="space-y-1.5">
+                    <span className="block text-[11px] text-slate-400">สีเส้นปะ</span>
+                    <div className="flex flex-wrap gap-2">
+                      {ANNOTATION_COLORS.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => onUpdateDashedLine(line.id, { color: hex })}
+                          aria-label={`เลือกสีเส้น ${hex}`}
+                          className={`w-7 h-7 rounded-full border-2 cursor-pointer ${
+                            line.color.toUpperCase() === hex.toUpperCase()
+                              ? 'border-white scale-110'
+                              : 'border-slate-700'
+                          }`}
+                          style={{ backgroundColor: hex }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-slate-400">ความหนาเส้น</span>
+                      <span className="font-mono text-amber-300">{line.strokeWidth.toFixed(1)} px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={1.5}
+                      max={10}
+                      step={0.5}
+                      value={line.strokeWidth}
+                      onChange={(e) =>
+                        onUpdateDashedLine(line.id, { strokeWidth: Number(e.target.value) })
+                      }
+                      className="studio-slider w-full"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-400">ความยาวขีด</span>
+                        <span className="font-mono text-slate-200">{line.dashLength}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={4}
+                        max={28}
+                        step={1}
+                        value={line.dashLength}
+                        onChange={(e) =>
+                          onUpdateDashedLine(line.id, { dashLength: Number(e.target.value) })
+                        }
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-400">ช่องว่าง</span>
+                        <span className="font-mono text-slate-200">{line.gapLength}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={2}
+                        max={22}
+                        step={1}
+                        value={line.gapLength}
+                        onChange={(e) =>
+                          onUpdateDashedLine(line.id, { gapLength: Number(e.target.value) })
+                        }
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 rounded-lg bg-[#090D14] border border-slate-800 p-2.5">
+                    {(() => {
+                      const effPts = getEffectiveDashedLinePoints(line, mt, mediaAspect);
+                      const isLocked = line.lockedToMedia !== false;
+                      return (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-medium text-slate-300">
+                              จุดของเส้นปะ ({effPts.length} จุด)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const last = effPts[effPts.length - 1] ?? { x: 50, y: 50 };
+                                const nextX = clampPct(last.x + 8, 2, 98);
+                                const nextY = clampPct(last.y, 2, 98);
+                                const raw = getDashedLinePoints(line);
+                                const merged: DashedLinePoint[] = raw.map((rp, i) => ({
+                                  x: effPts[i]?.x ?? rp.x,
+                                  y: effPts[i]?.y ?? rp.y,
+                                  anchor:
+                                    rp.anchor ??
+                                    stagePctToMediaAnchor(
+                                      effPts[i]?.x ?? rp.x,
+                                      effPts[i]?.y ?? rp.y,
+                                      mtRef.current,
+                                      mediaAspect
+                                    ),
+                                }));
+                                merged.push({
+                                  x: nextX,
+                                  y: nextY,
+                                  anchor: stagePctToMediaAnchor(nextX, nextY, mtRef.current, mediaAspect),
+                                });
+                                onUpdateDashedLine(line.id, buildDashedLinePatchFromPoints(merged));
+                              }}
+                              className="h-7 px-2 rounded-md bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/50 text-cyan-200 text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" />
+                              เพิ่มจุด
+                            </button>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {effPts.map((_, idx) => (
+                              <span
+                                key={`vchip-${idx}`}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 border border-slate-700 text-[10px] font-mono text-slate-200"
+                              >
+                                จุด {idx + 1}
+                                {effPts.length > 2 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => removeDashedLineVertex(line, idx)}
+                                    aria-label={`ลบจุดที่ ${idx + 1}`}
+                                    className="text-rose-400 hover:text-rose-300 cursor-pointer"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </span>
+                            ))}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextLocked = !isLocked;
+                              if (nextLocked) {
+                                const synced: DashedLinePoint[] = effPts.map((pt) => ({
+                                  x: pt.x,
+                                  y: pt.y,
+                                  anchor: stagePctToMediaAnchor(pt.x, pt.y, mtRef.current, mediaAspect),
+                                }));
+                                onUpdateDashedLine(line.id, {
+                                  ...buildDashedLinePatchFromPoints(synced),
+                                  lockedToMedia: true,
+                                });
+                              } else {
+                                onUpdateDashedLine(line.id, { lockedToMedia: false });
+                              }
+                            }}
+                            className={`w-full h-8 rounded-md border text-[11px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                              isLocked
+                                ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200'
+                                : 'bg-slate-900 border-slate-700 text-slate-300'
+                            }`}
+                          >
+                            {isLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                            ล็อกตามตำแหน่งภาพ: {isLocked ? 'เปิด' : 'ปิด'}
+                          </button>
+                        </>
+                      );
+                    })()}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onUpdateDashedLine(line.id, { arrowEnd: !line.arrowEnd })}
+                    className={`w-full h-9 rounded-lg border text-xs font-semibold cursor-pointer ${
+                      line.arrowEnd
+                        ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                        : 'bg-[#090D14] border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    หัวลูกศรที่ปลายเส้น: {line.arrowEnd ? 'เปิด' : 'ปิด'}
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-400">เริ่มที่</span>
+                        <span className="font-mono text-cyan-300">{line.appearTime.toFixed(1)}วิ</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={maxAppear}
+                        step={0.1}
+                        value={Math.min(maxAppear, line.appearTime)}
+                        onChange={(e) =>
+                          onUpdateDashedLine(line.id, { appearTime: Number(e.target.value) })
+                        }
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-400">นาน</span>
+                        <span className="font-mono text-amber-300">{curDur.toFixed(1)}วิ</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={maxDur}
+                        step={0.1}
+                        value={curDur}
+                        onChange={(e) =>
+                          onUpdateDashedLine(line.id, { displayDuration: Number(e.target.value) })
+                        }
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 px-4 py-3 border-t border-slate-800 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDeleteDashedLine(line.id);
+                      setActiveLinePopupId(null);
+                      setSelectedLineId(null);
+                    }}
+                    className="h-10 px-3.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    ลบ
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveLinePopupId(null)}
+                    className="flex-1 h-10 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs cursor-pointer"
+                  >
+                    เสร็จสิ้น
+                  </button>
+                </div>
               </div>
             </div>
           );

@@ -24,12 +24,14 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type {
+  DashedLineAnnotation,
   InsetMedia,
   MarkerPointerStyle,
   MarkerPoint,
   MarkerZoomFocus,
   MediaTransform,
   StudioProject,
+  TextBoxAnnotation,
 } from '../types';
 import {
   DEFAULT_CALLOUT_SCALE,
@@ -43,13 +45,17 @@ import {
   MIN_DURATION,
   MIN_MARKERS,
   clampMaxMarkers,
+  computeInsetBoxSize,
   createDefaultZoomFocus,
   formatTimecode,
   getMarkerEndTime,
+  getRectEdgePoint,
+  hexToRgba,
+  isAnnotationVisibleAt,
   isMarkerVisibleAt,
   sortMarkersByTime,
 } from '../types';
-import { getEffectiveMarkerCoords, stagePctToMediaAnchor } from '../utils/mediaCoords';
+import { getEffectiveDashedLinePoints, getEffectiveMarkerCoords, stagePctToMediaAnchor } from '../utils/mediaCoords';
 import {
   IDENTITY_ZOOM_CAMERA,
   boxWidthToMagnification,
@@ -112,6 +118,8 @@ interface VideoStageProps {
   onUpdateMarkerZoom: (id: string, patch: Partial<MarkerZoomFocus>) => void;
   onTestMarkerZoom: (id: string) => void;
   onUpdateInsetMedia: (markerId: string, patch: Partial<InsetMedia>) => void;
+  onUpdateTextBox?: (id: string, patch: Partial<TextBoxAnnotation>) => void;
+  onUpdateDashedLine?: (id: string, patch: Partial<DashedLineAnnotation>) => void;
 }
 
 export function VideoStage({
@@ -1497,9 +1505,32 @@ export function VideoStage({
               const pLbl = clampReadoutToViewport(pLblRaw.x, pLblRaw.y, zoomCam, project.calloutStyle);
               const mxPct = pTip.x;
               const myPct = pTip.y;
-              const lxPct = pLbl.x;
-              const lyPct = pLbl.y;
-              const startPad = project.calloutStyle === 'circle' ? 30 * cScale : 12;
+              let shaftAnchorX = pLbl.x;
+              let shaftAnchorY = pLbl.y;
+              let startPad = project.calloutStyle === 'circle' ? 30 * cScale : 12;
+              if (m.insetMedia) {
+                const { width: iw, height: ih } = computeInsetBoxSize(
+                  m.insetMedia.aspect,
+                  m.insetMedia.scale
+                );
+                const oxPx = (Number.isFinite(m.insetMedia.offsetX) ? (m.insetMedia.offsetX as number) : 0) * cScale;
+                const oyPx = (Number.isFinite(m.insetMedia.offsetY) ? (m.insetMedia.offsetY as number) : 0) * cScale;
+                const stageWpx = Math.max(120, stageRef.current?.clientWidth || 640);
+                const stageHpx = Math.max(80, stageRef.current?.clientHeight || 360);
+                const edge = getRectEdgePoint(
+                  pLbl.x + (oxPx / stageWpx) * 100,
+                  pLbl.y + (oyPx / stageHpx) * 100,
+                  ((iw * cScale) / 2 / stageWpx) * 100,
+                  ((ih * cScale) / 2 / stageHpx) * 100,
+                  mxPct,
+                  myPct
+                );
+                shaftAnchorX = edge.x;
+                shaftAnchorY = edge.y;
+                startPad = 0;
+              }
+              const lxPct = shaftAnchorX;
+              const lyPct = shaftAnchorY;
               const endPad = getEndPad(style, mSize);
               const seg = getShaftSegment(lxPct, lyPct, mxPct, myPct, startPad, endPad);
               const strokeW = Math.max(1.2, 2.5 * Math.min(1.4, Math.max(0.5, mSize)));
@@ -1560,6 +1591,59 @@ export function VideoStage({
                       }}
                       onPointerDown={(e) => handleDragStartPointer(e, m, 'tip')}
                       onMouseDown={(e) => handleDragStartMouse(e, m, 'tip')}
+                    />
+                  )}
+                </g>
+              );
+            })}
+            {(project.dashedLines ?? []).map((line) => {
+              if (!isAnnotationVisibleAt(line.appearTime, line.displayDuration, currentTime, project.duration)) {
+                return null;
+              }
+              const effPts = getEffectiveDashedLinePoints(line, mt, mediaAspect);
+              if (effPts.length < 2) return null;
+              const projPts = effPts.map((pt) => projectPointToCamera(pt.x, pt.y, zoomCam));
+              const polyStr = projPts
+                .map((p) => `${(p.x / 100) * SVG_W},${(p.y / 100) * SVG_H}`)
+                .join(' ');
+              const pPrev = projPts[projPts.length - 2];
+              const pLast = projPts[projPts.length - 1];
+              const dashArr = `${Math.max(2, line.dashLength * 1.4)} ${Math.max(2, line.gapLength * 1.4)}`;
+              const sw = Math.max(1.5, line.strokeWidth * 1.2);
+              return (
+                <g key={`vs-dl-${line.id}`} style={{ pointerEvents: 'none' }}>
+                  <polyline
+                    points={polyStr}
+                    fill="none"
+                    stroke="rgba(9,13,20,0.65)"
+                    strokeWidth={sw + 2.4}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeDasharray={dashArr}
+                  />
+                  <polyline
+                    points={polyStr}
+                    fill="none"
+                    stroke={line.color}
+                    strokeWidth={sw}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeDasharray={dashArr}
+                  />
+                  {line.arrowEnd && (
+                    <polygon
+                      points={computeArrowPolygonPoints(
+                        pLast.x,
+                        pLast.y,
+                        pPrev.x,
+                        pPrev.y,
+                        'triangle',
+                        Math.max(0.7, Math.min(1.6, line.strokeWidth / 3.2))
+                      )}
+                      fill={line.color}
+                      stroke="#0B0F17"
+                      strokeWidth={1.6}
+                      strokeLinejoin="round"
                     />
                   )}
                 </g>
@@ -1756,7 +1840,7 @@ export function VideoStage({
                       transformOrigin: 'center center',
                     }}
                   >
-                    {project.calloutStyle === 'circle' ? (
+                    {!marker.insetMedia && (project.calloutStyle === 'circle' ? (
                       <div
                         draggable={false}
                         onDragStart={(e) => e.preventDefault()}
@@ -1904,7 +1988,7 @@ export function VideoStage({
                         </div>
                       )}
                     </div>
-                  )}
+                  ))}
                   {marker.insetMedia && (
                     <InsetMediaFrame
                       inset={marker.insetMedia}
@@ -1913,17 +1997,45 @@ export function VideoStage({
                       isPlaying={isPlaying}
                       interactive={!isPlacementMode && !isEditingZoomBox}
                       parentScale={cScale}
-                      baseOffsetY={
-                        project.calloutStyle === 'circle'
-                          ? (isLatest ? 42 : 37) + 8
-                          : (46 + (marker.waveform !== 'none' ? 16 : 0) + (marker.note ? 10 : 0)) + 8
-                      }
+                      centered={true}
+                      seqBadge={seqNum}
+                      baseOffsetY={0}
                       onSelect={() => onSelectMarker(marker.id)}
                       onUpdate={(patch) => onUpdateInsetMedia(marker.id, patch)}
                     />
                   )}
                   </div>
                 </div>
+              </div>
+            );
+          })}
+
+          {(project.textBoxes ?? []).map((tb) => {
+            if (!isAnnotationVisibleAt(tb.appearTime, tb.displayDuration, currentTime, project.duration)) {
+              return null;
+            }
+            const p = projectPointToCamera(tb.x, tb.y, zoomCam);
+            const bgFill =
+              tb.bgColor && tb.bgColor !== 'transparent'
+                ? hexToRgba(tb.bgColor, tb.bgOpacity ?? 0.78)
+                : 'transparent';
+            return (
+              <div
+                key={`vs-tb-${tb.id}`}
+                style={{
+                  left: `${p.x}%`,
+                  top: `${p.y}%`,
+                  color: tb.color,
+                  backgroundColor: bgFill,
+                  fontSize: `${Math.max(10, Math.round(tb.fontSize * 0.85))}px`,
+                  fontWeight: tb.bold ? 700 : 500,
+                  borderColor: tb.border ? tb.color : 'transparent',
+                }}
+                className={`absolute -translate-x-1/2 -translate-y-1/2 z-20 px-2.5 py-1 rounded-md max-w-[75%] whitespace-pre-wrap text-center leading-snug pointer-events-none shadow-lg ${
+                  tb.border ? 'border' : ''
+                }`}
+              >
+                {tb.text || 'ข้อความ'}
               </div>
             );
           })}

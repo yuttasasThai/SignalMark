@@ -5,14 +5,18 @@ import {
   DEFAULT_CALLOUT_SCALE,
   DEFAULT_MARKER_SIZE,
   DEFAULT_MARKER_STYLE,
+  computeInsetBoxSize,
   formatTimecode,
   getMarkerEndTime,
   getMarkerLeadInSec,
+  getRectEdgePoint,
+  hexToRgba,
+  isAnnotationVisibleAt,
   isMarkerTopVisibleAt,
   isMarkerVisibleAt,
   sortMarkersByTime,
 } from '../types';
-import { getEffectiveMarkerCoords } from '../utils/mediaCoords';
+import { getEffectiveDashedLinePoints, getEffectiveMarkerCoords } from '../utils/mediaCoords';
 import {
   buildLockedZoomCamera,
   clampReadoutToViewport,
@@ -411,9 +415,30 @@ export function PreviewModal({
                       const style: MarkerPointerStyle = m.markerStyle ?? DEFAULT_MARKER_STYLE;
                       const mSize = Math.max(0.35, Math.min(2.0, m.markerSize ?? DEFAULT_MARKER_SIZE));
                       const cScale = Math.max(0.45, Math.min(1.5, m.calloutScale ?? DEFAULT_CALLOUT_SCALE));
-                      const startPad = project.calloutStyle === 'circle' ? 30 * cScale : 12;
+                      let shaftAnchorX = pLbl.x;
+                      let shaftAnchorY = pLbl.y;
+                      let startPad = project.calloutStyle === 'circle' ? 30 * cScale : 12;
+                      if (m.insetMedia) {
+                        const { width: iw, height: ih } = computeInsetBoxSize(
+                          m.insetMedia.aspect,
+                          m.insetMedia.scale
+                        );
+                        const oxPx = (Number.isFinite(m.insetMedia.offsetX) ? (m.insetMedia.offsetX as number) : 0) * cScale;
+                        const oyPx = (Number.isFinite(m.insetMedia.offsetY) ? (m.insetMedia.offsetY as number) : 0) * cScale;
+                        const edge = getRectEdgePoint(
+                          pLbl.x + (oxPx / 640) * 100,
+                          pLbl.y + (oyPx / 360) * 100,
+                          ((iw * cScale) / 2 / 640) * 100,
+                          ((ih * cScale) / 2 / 360) * 100,
+                          pTip.x,
+                          pTip.y
+                        );
+                        shaftAnchorX = edge.x;
+                        shaftAnchorY = edge.y;
+                        startPad = 0;
+                      }
                       const endPad = getEndPad(style, mSize);
-                      const seg = getShaftSegment(pLbl.x, pLbl.y, pTip.x, pTip.y, startPad, endPad);
+                      const seg = getShaftSegment(shaftAnchorX, shaftAnchorY, pTip.x, pTip.y, startPad, endPad);
                       const strokeW = Math.max(1.2, 2.5 * Math.min(1.4, Math.max(0.5, mSize)));
                       const endTime = getMarkerEndTime(m, project.duration);
                       const rem = endTime - currentTime;
@@ -448,14 +473,54 @@ export function PreviewModal({
                               points={computeArrowPolygonPoints(
                                 pTip.x,
                                 pTip.y,
-                                pLbl.x,
-                                pLbl.y,
+                                shaftAnchorX,
+                                shaftAnchorY,
                                 style,
                                 mSize
                               )}
                               fill={m.color}
                               stroke="#0B0F17"
                               strokeWidth={Math.max(1, 1.8 * Math.min(1.2, mSize))}
+                              strokeLinejoin="round"
+                            />
+                          )}
+                        </g>
+                      );
+                    })}
+                    {(project.dashedLines ?? []).map((line) => {
+                      if (!isAnnotationVisibleAt(line.appearTime, line.displayDuration, currentTime, project.duration)) {
+                        return null;
+                      }
+                      const effPts = getEffectiveDashedLinePoints(line, mt, mediaAspect);
+                      if (effPts.length < 2) return null;
+                      const projPts = effPts.map((pt) => {
+                        const pb = projectPointToCamera(pt.x, pt.y, zoomCam);
+                        return rotateViewportPoint(pb.x, pb.y, rightViewRot, 16 / 9);
+                      });
+                      const polyStr = projPts
+                        .map((p) => `${(p.x / 100) * SVG_W},${(p.y / 100) * SVG_H}`)
+                        .join(' ');
+                      const pPrev = projPts[projPts.length - 2];
+                      const pLast = projPts[projPts.length - 1];
+                      const dashArr = `${Math.max(2, line.dashLength * 1.4)} ${Math.max(2, line.gapLength * 1.4)}`;
+                      const sw = Math.max(1.5, line.strokeWidth * 1.2);
+                      return (
+                        <g key={`pv-sp-dl-${line.id}`}>
+                          <polyline points={polyStr} fill="none" stroke="rgba(9,13,20,0.65)" strokeWidth={sw + 2.4} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={dashArr} />
+                          <polyline points={polyStr} fill="none" stroke={line.color} strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={dashArr} />
+                          {line.arrowEnd && (
+                            <polygon
+                              points={computeArrowPolygonPoints(
+                                pLast.x,
+                                pLast.y,
+                                pPrev.x,
+                                pPrev.y,
+                                'triangle',
+                                Math.max(0.7, Math.min(1.6, line.strokeWidth / 3.2))
+                              )}
+                              fill={line.color}
+                              stroke="#0B0F17"
+                              strokeWidth={1.6}
                               strokeLinejoin="round"
                             />
                           )}
@@ -565,7 +630,7 @@ export function PreviewModal({
                               transformOrigin: 'center center',
                             }}
                           >
-                            {project.calloutStyle === 'circle' ? (
+                            {!m.insetMedia && (project.calloutStyle === 'circle' ? (
                               <div
                                 className={`relative rounded-full flex flex-col items-center justify-center bg-[#090D14]/94 backdrop-blur-sm border-[3px] shadow-2xl ${
                                   isLatest ? 'w-[74px] h-[74px]' : 'w-[66px] h-[66px]'
@@ -625,22 +690,51 @@ export function PreviewModal({
                                   </div>
                                 )}
                               </div>
-                            )}
+                            ))}
                             {m.insetMedia && (
                               <InsetMediaFrame
                                 inset={m.insetMedia}
                                 color={m.color}
                                 isSelected={isLatest}
                                 isPlaying={isPlaying}
-                                baseOffsetY={
-                                  project.calloutStyle === 'circle'
-                                    ? (isLatest ? 37 : 33) + 8
-                                    : (40 + (m.waveform !== 'none' ? 14 : 0) + (m.note ? 10 : 0)) + 8
-                                }
+                                centered={true}
+                                seqBadge={seqNum}
+                                baseOffsetY={0}
                               />
                             )}
                           </div>
                         </div>
+                      </div>
+                    );
+                  })}
+
+                  {(project.textBoxes ?? []).map((tb) => {
+                    if (!isAnnotationVisibleAt(tb.appearTime, tb.displayDuration, currentTime, project.duration)) {
+                      return null;
+                    }
+                    const pBase = projectPointToCamera(tb.x, tb.y, zoomCam);
+                    const p = rotateViewportPoint(pBase.x, pBase.y, rightViewRot, 16 / 9);
+                    const bgFill =
+                      tb.bgColor && tb.bgColor !== 'transparent'
+                        ? hexToRgba(tb.bgColor, tb.bgOpacity ?? 0.78)
+                        : 'transparent';
+                    return (
+                      <div
+                        key={`pv-sp-tb-${tb.id}`}
+                        style={{
+                          left: `${p.x}%`,
+                          top: `${p.y}%`,
+                          color: tb.color,
+                          backgroundColor: bgFill,
+                          fontSize: `${Math.max(10, Math.round(tb.fontSize * 0.75))}px`,
+                          fontWeight: tb.bold ? 700 : 500,
+                          borderColor: tb.border ? tb.color : 'transparent',
+                        }}
+                        className={`absolute -translate-x-1/2 -translate-y-1/2 z-20 px-2.5 py-1 rounded-md max-w-[75%] whitespace-pre-wrap text-center leading-snug pointer-events-none shadow-lg ${
+                          tb.border ? 'border' : ''
+                        }`}
+                      >
+                        {tb.text || 'ข้อความ'}
                       </div>
                     );
                   })}
@@ -793,9 +887,28 @@ export function PreviewModal({
             const style: MarkerPointerStyle = m.markerStyle ?? DEFAULT_MARKER_STYLE;
             const mSize = Math.max(0.35, Math.min(2.0, m.markerSize ?? DEFAULT_MARKER_SIZE));
             const cScale = Math.max(0.45, Math.min(1.5, m.calloutScale ?? DEFAULT_CALLOUT_SCALE));
-            const lxPct = pLbl.x;
-            const lyPct = pLbl.y;
-            const startPad = project.calloutStyle === 'circle' ? 35 * cScale : 12;
+            let lxPct = pLbl.x;
+            let lyPct = pLbl.y;
+            let startPad = project.calloutStyle === 'circle' ? 35 * cScale : 12;
+            if (m.insetMedia) {
+              const { width: iw, height: ih } = computeInsetBoxSize(
+                m.insetMedia.aspect,
+                m.insetMedia.scale
+              );
+              const oxPx = (Number.isFinite(m.insetMedia.offsetX) ? (m.insetMedia.offsetX as number) : 0) * cScale;
+              const oyPx = (Number.isFinite(m.insetMedia.offsetY) ? (m.insetMedia.offsetY as number) : 0) * cScale;
+              const edge = getRectEdgePoint(
+                pLbl.x + (oxPx / 768) * 100,
+                pLbl.y + (oyPx / 432) * 100,
+                ((iw * cScale) / 2 / 768) * 100,
+                ((ih * cScale) / 2 / 432) * 100,
+                pTip.x,
+                pTip.y
+              );
+              lxPct = edge.x;
+              lyPct = edge.y;
+              startPad = 0;
+            }
             const endPad = getEndPad(style, mSize);
             const seg = getShaftSegment(lxPct, lyPct, pTip.x, pTip.y, startPad, endPad);
             const strokeW = Math.max(1.2, 2.5 * Math.min(1.4, Math.max(0.5, mSize)));
@@ -833,6 +946,43 @@ export function PreviewModal({
                     fill={m.color}
                     stroke="#0B0F17"
                     strokeWidth={Math.max(1, 1.8 * Math.min(1.2, mSize))}
+                    strokeLinejoin="round"
+                  />
+                )}
+              </g>
+            );
+          })}
+          {(project.dashedLines ?? []).map((line) => {
+            if (!isAnnotationVisibleAt(line.appearTime, line.displayDuration, currentTime, project.duration)) {
+              return null;
+            }
+            const effPts = getEffectiveDashedLinePoints(line, mt, mediaAspect);
+            if (effPts.length < 2) return null;
+            const projPts = effPts.map((pt) => projectPointToCamera(pt.x, pt.y, zoomCam));
+            const polyStr = projPts
+              .map((p) => `${(p.x / 100) * SVG_W},${(p.y / 100) * SVG_H}`)
+              .join(' ');
+            const pPrev = projPts[projPts.length - 2];
+            const pLast = projPts[projPts.length - 1];
+            const dashArr = `${Math.max(2, line.dashLength * 1.4)} ${Math.max(2, line.gapLength * 1.4)}`;
+            const sw = Math.max(1.5, line.strokeWidth * 1.2);
+            return (
+              <g key={`pv-dl-${line.id}`}>
+                <polyline points={polyStr} fill="none" stroke="rgba(9,13,20,0.65)" strokeWidth={sw + 2.4} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={dashArr} />
+                <polyline points={polyStr} fill="none" stroke={line.color} strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={dashArr} />
+                {line.arrowEnd && (
+                  <polygon
+                    points={computeArrowPolygonPoints(
+                      pLast.x,
+                      pLast.y,
+                      pPrev.x,
+                      pPrev.y,
+                      'triangle',
+                      Math.max(0.7, Math.min(1.6, line.strokeWidth / 3.2))
+                    )}
+                    fill={line.color}
+                    stroke="#0B0F17"
+                    strokeWidth={1.6}
                     strokeLinejoin="round"
                   />
                 )}
@@ -939,7 +1089,7 @@ export function PreviewModal({
                     transformOrigin: 'center center',
                   }}
                 >
-                  {project.calloutStyle === 'circle' ? (
+                  {!m.insetMedia && (project.calloutStyle === 'circle' ? (
                     <div
                       className={`relative rounded-full flex flex-col items-center justify-center bg-[#090D14]/94 backdrop-blur-sm border-[3px] shadow-2xl ${
                         isLatest ? 'w-[90px] h-[90px]' : 'w-[80px] h-[80px]'
@@ -987,22 +1137,50 @@ export function PreviewModal({
                         </div>
                       )}
                     </div>
-                  )}
+                  ))}
                   {m.insetMedia && (
                     <InsetMediaFrame
                       inset={m.insetMedia}
                       color={m.color}
                       isSelected={isLatest}
                       isPlaying={isPlaying}
-                      baseOffsetY={
-                        project.calloutStyle === 'circle'
-                          ? (isLatest ? 45 : 40) + 8
-                          : (46 + (m.waveform !== 'none' ? 16 : 0) + (m.note ? 10 : 0)) + 8
-                      }
+                      centered={true}
+                      seqBadge={seqNum}
+                      baseOffsetY={0}
                     />
                   )}
                 </div>
               </div>
+            </div>
+          );
+        })}
+
+        {(project.textBoxes ?? []).map((tb) => {
+          if (!isAnnotationVisibleAt(tb.appearTime, tb.displayDuration, currentTime, project.duration)) {
+            return null;
+          }
+          const p = projectPointToCamera(tb.x, tb.y, zoomCam);
+          const bgFill =
+            tb.bgColor && tb.bgColor !== 'transparent'
+              ? hexToRgba(tb.bgColor, tb.bgOpacity ?? 0.78)
+              : 'transparent';
+          return (
+            <div
+              key={`pv-tb-${tb.id}`}
+              style={{
+                left: `${p.x}%`,
+                top: `${p.y}%`,
+                color: tb.color,
+                backgroundColor: bgFill,
+                fontSize: `${Math.max(10, Math.round(tb.fontSize * 0.9))}px`,
+                fontWeight: tb.bold ? 700 : 500,
+                borderColor: tb.border ? tb.color : 'transparent',
+              }}
+              className={`absolute -translate-x-1/2 -translate-y-1/2 z-20 px-2.5 py-1 rounded-md max-w-[78%] whitespace-pre-wrap text-center leading-snug pointer-events-none shadow-lg ${
+                tb.border ? 'border' : ''
+              }`}
+            >
+              {tb.text || 'ข้อความ'}
             </div>
           );
         })}
