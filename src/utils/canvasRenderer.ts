@@ -1,6 +1,6 @@
-import type { CalloutPlacement, MarkerPoint, MediaTransform, StudioProject, WaveformType } from '../types';
-import { DEFAULT_MEDIA_TRANSFORM, computeInsetBoxSize, formatTimecode, getMarkerEndTime, getMarkerLeadInSec, isMarkerTopVisibleAt, isMarkerVisibleAt, sortMarkersByTime } from '../types';
-import { getEffectiveMarkerCoords } from './mediaCoords';
+import type { CalloutPlacement, DashedLineAnnotation, MarkerPoint, MediaTransform, StudioProject, TextBoxAnnotation, WaveformType } from '../types';
+import { DEFAULT_MEDIA_TRANSFORM, computeInsetBoxSize, formatTimecode, getMarkerEndTime, getMarkerLeadInSec, getRectEdgePoint, hexToRgba, isAnnotationVisibleAt, isMarkerTopVisibleAt, isMarkerVisibleAt, sortMarkersByTime } from '../types';
+import { getEffectiveDashedLinePoints, getEffectiveMarkerCoords } from './mediaCoords';
 import {
   buildLockedZoomCamera,
   clampReadoutToViewport,
@@ -224,7 +224,9 @@ function drawInsetMediaFrame(
   anchorCenterY: number,
   baseOffsetY: number,
   scaleFactor: number,
-  baseWidth = 112
+  baseWidth = 112,
+  centered = false,
+  seqBadge?: number
 ) {
   const inset = marker.insetMedia;
   if (!inset) return;
@@ -239,7 +241,7 @@ function drawInsetMediaFrame(
   const ox = (Number.isFinite(inset.offsetX) ? (inset.offsetX as number) : 0) * scaleFactor;
   const oy = (Number.isFinite(inset.offsetY) ? (inset.offsetY as number) : 0) * scaleFactor;
   const cx = anchorCenterX + ox;
-  const cy = anchorCenterY + (baseOffsetY + logH / 2) * scaleFactor + oy;
+  const cy = anchorCenterY + (centered ? 0 : (baseOffsetY + logH / 2) * scaleFactor) + oy;
   const x = cx - drawW / 2;
   const y = cy - drawH / 2;
   const r = Math.max(6, Math.round(8 * scaleFactor));
@@ -273,6 +275,150 @@ function drawInsetMediaFrame(
   ctx.lineWidth = Math.max(2, 2.2 * Math.min(1.6, scaleFactor));
   ctx.strokeStyle = marker.color;
   ctx.stroke();
+  ctx.restore();
+
+  if (typeof seqBadge === 'number' && seqBadge > 0) {
+    const br = Math.max(8, 12 * Math.min(1.6, scaleFactor));
+    const bx = x + drawW - br - 5 * scaleFactor;
+    const by = y + br + 5 * scaleFactor;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(bx, by, br, 0, Math.PI * 2);
+    ctx.fillStyle = marker.color;
+    ctx.fill();
+    ctx.lineWidth = Math.max(1.5, 2 * Math.min(1.5, scaleFactor));
+    ctx.strokeStyle = '#0B0F17';
+    ctx.stroke();
+    ctx.font = `700 ${Math.max(9, Math.round(11.5 * Math.min(1.6, scaleFactor)))}px "IBM Plex Mono", monospace`;
+    ctx.fillStyle = '#0B0F17';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(seqBadge), bx, by + 0.5);
+    ctx.restore();
+  }
+}
+
+function drawDashedLineOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  pts: Array<{ x: number; y: number }>,
+  line: DashedLineAnnotation,
+  scaleFactor: number
+) {
+  if (pts.length < 2) return;
+  const sw = Math.max(1.6, line.strokeWidth * scaleFactor);
+  const dash = [
+    Math.max(4, line.dashLength * scaleFactor),
+    Math.max(3, line.gapLength * scaleFactor),
+  ];
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.setLineDash(dash);
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i += 1) {
+    ctx.lineTo(pts[i].x, pts[i].y);
+  }
+  ctx.strokeStyle = 'rgba(9, 13, 20, 0.72)';
+  ctx.lineWidth = sw + 2.6 * scaleFactor;
+  ctx.stroke();
+  ctx.strokeStyle = line.color;
+  ctx.lineWidth = sw;
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  if (line.arrowEnd) {
+    const pPrev = pts[pts.length - 2];
+    const pLast = pts[pts.length - 1];
+    const angle = Math.atan2(pLast.y - pPrev.y, pLast.x - pPrev.x);
+    const size = Math.max(9, 13 * Math.max(0.75, Math.min(1.8, line.strokeWidth / 3)) * scaleFactor);
+    const backX = pLast.x - Math.cos(angle) * size;
+    const backY = pLast.y - Math.sin(angle) * size;
+    const px = -Math.sin(angle) * size * 0.58;
+    const py = Math.cos(angle) * size * 0.58;
+    ctx.beginPath();
+    ctx.moveTo(pLast.x, pLast.y);
+    ctx.lineTo(backX + px, backY + py);
+    ctx.lineTo(backX - px, backY - py);
+    ctx.closePath();
+    ctx.fillStyle = line.color;
+    ctx.fill();
+    ctx.lineWidth = Math.max(1.2, 1.8 * scaleFactor);
+    ctx.strokeStyle = '#0B0F17';
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawTextBoxOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  tb: TextBoxAnnotation,
+  scaleFactor: number,
+  maxWidth: number
+) {
+  const raw = (tb.text || 'ข้อความ').trim() || 'ข้อความ';
+  const fontSize = Math.max(11, Math.round(tb.fontSize * scaleFactor));
+  ctx.save();
+  ctx.font = `${tb.bold ? 700 : 500} ${fontSize}px "IBM Plex Sans Thai", system-ui, sans-serif`;
+  const padX = Math.round(11 * scaleFactor);
+  const padY = Math.round(6 * scaleFactor);
+  const lineHeight = fontSize * 1.32;
+  const paragraphs = raw.split('\n');
+  const lines: string[] = [];
+  const innerMax = Math.max(60, maxWidth - padX * 2);
+
+  for (const para of paragraphs) {
+    if (!para) {
+      lines.push('');
+      continue;
+    }
+    let current = '';
+    for (const ch of para) {
+      const next = current + ch;
+      if (ctx.measureText(next).width > innerMax && current.length > 0) {
+        lines.push(current);
+        current = ch;
+      } else {
+        current = next;
+      }
+    }
+    if (current) lines.push(current);
+  }
+  const textW = lines.reduce((acc, l) => Math.max(acc, ctx.measureText(l).width), 0);
+  const boxW = Math.min(maxWidth, textW + padX * 2);
+  const boxH = lines.length * lineHeight + padY * 2;
+  const bx = cx - boxW / 2;
+  const by = cy - boxH / 2;
+  const r = Math.max(5, Math.round(7 * scaleFactor));
+
+  const bgFill =
+    tb.bgColor && tb.bgColor !== 'transparent'
+      ? hexToRgba(tb.bgColor, tb.bgOpacity ?? 0.78)
+      : 'transparent';
+  if (bgFill !== 'transparent') {
+    roundRect(ctx, bx, by, boxW, boxH, r);
+    ctx.fillStyle = bgFill;
+    ctx.fill();
+  }
+  if (tb.border) {
+    roundRect(ctx, bx, by, boxW, boxH, r);
+    ctx.lineWidth = Math.max(1.4, 2 * scaleFactor);
+    ctx.strokeStyle = tb.color;
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = tb.color;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.shadowColor = 'rgba(0,0,0,0.65)';
+  ctx.shadowBlur = Math.round(4 * scaleFactor);
+  lines.forEach((line, idx) => {
+    const ty = by + padY + lineHeight * (idx + 0.5);
+    ctx.fillText(line, cx, ty);
+  });
   ctx.restore();
 }
 
@@ -812,7 +958,38 @@ export function renderCompositionFrame({
               ? 9 * mSize
               : 6 * mSize;
 
-      if (project.calloutStyle === 'circle') {
+      const insetEl = insetElements?.[marker.id] ?? null;
+      if (marker.insetMedia && insetEl) {
+        const imw =
+          insetEl instanceof HTMLVideoElement
+            ? insetEl.videoWidth
+            : insetEl.naturalWidth || insetEl.width;
+        const imh =
+          insetEl instanceof HTMLVideoElement
+            ? insetEl.videoHeight
+            : insetEl.naturalHeight || insetEl.height;
+        const natAspect = imw > 0 && imh > 0 ? imw / imh : marker.insetMedia.aspect;
+        const { width: logW, height: logH } = computeInsetBoxSize(natAspect, marker.insetMedia.scale, 112);
+        const halfW = (logW * cScale) / 2;
+        const halfH = (logH * cScale) / 2;
+        const ox = (Number.isFinite(marker.insetMedia.offsetX) ? (marker.insetMedia.offsetX as number) : 0) * cScale;
+        const oy = (Number.isFinite(marker.insetMedia.offsetY) ? (marker.insetMedia.offsetY as number) : 0) * cScale;
+        const safeCx = Math.max(
+          rightClipRect.x + halfW + 8,
+          Math.min(rightClipRect.x + rightClipRect.w - halfW - 8, lx + ox)
+        );
+        const safeCy = Math.max(
+          rightClipRect.y + halfH + 8,
+          Math.min(rightClipRect.y + rightClipRect.h - halfH - 8, ly + oy)
+        );
+        const edge = getRectEdgePoint(safeCx, safeCy, halfW, halfH, px, py);
+        ctx.save();
+        ctx.globalAlpha = eased;
+        drawShaftSplit(edge.x, edge.y, px, py, marker.color, 0, endPad, mSize);
+        drawPointerTipSplit(px, py, edge.x, edge.y, marker.color, pointerStyle, mSize);
+        drawInsetMediaFrame(ctx, insetEl, marker, safeCx - ox, safeCy - oy, 0, cScale, 112, true, seqNum);
+        ctx.restore();
+      } else if (project.calloutStyle === 'circle') {
         const baseR = (isLatest ? 43 : 38) * cScale;
         const r = baseR * (0.78 + 0.22 * (1 - Math.pow(1 - fadeIn, 3)));
         const safeLx = Math.max(rightClipRect.x + r + 8, Math.min(rightClipRect.x + rightClipRect.w - r - 8, lx));
@@ -934,6 +1111,40 @@ export function renderCompositionFrame({
           ctx.restore();
         }
       }
+    });
+
+    // User-drawn Dashed Lines (split mode, multi-point & media-locked)
+    (project.dashedLines ?? []).forEach((line) => {
+      if (!isAnnotationVisibleAt(line.appearTime, line.displayDuration, currentTime, project.duration)) {
+        return;
+      }
+      const effPts = getEffectiveDashedLinePoints(line, mediaTransform, mediaAspect);
+      const canvasPts = effPts.map((pt) => {
+        const pb = projectPointToCamera(pt.x, pt.y, zoomCam);
+        const p = rotateViewportPoint(pb.x, pb.y, rightViewRot, 16 / 9);
+        return {
+          x: rightRect.x + (p.x / 100) * rightRect.w,
+          y: rightRect.y + (p.y / 100) * rightRect.h,
+        };
+      });
+      drawDashedLineOnCanvas(ctx, canvasPts, line, Math.max(0.85, rightRect.w / 640));
+    });
+
+    // User Text Boxes (split mode)
+    (project.textBoxes ?? []).forEach((tb) => {
+      if (!isAnnotationVisibleAt(tb.appearTime, tb.displayDuration, currentTime, project.duration)) {
+        return;
+      }
+      const pb = projectPointToCamera(tb.x, tb.y, zoomCam);
+      const p = rotateViewportPoint(pb.x, pb.y, rightViewRot, 16 / 9);
+      drawTextBoxOnCanvas(
+        ctx,
+        rightRect.x + (p.x / 100) * rightRect.w,
+        rightRect.y + (p.y / 100) * rightRect.h,
+        tb,
+        Math.max(0.75, rightRect.w / 760),
+        rightClipRect.w * 0.78
+      );
     });
 
     // Subtle corner brackets while zoomed in
@@ -1267,6 +1478,34 @@ export function renderCompositionFrame({
               ? 6 * mSize
               : 6 * mSize;
 
+    const singleInsetEl = insetElements?.[marker.id] ?? null;
+    if (marker.insetMedia && singleInsetEl) {
+      const imw =
+        singleInsetEl instanceof HTMLVideoElement
+          ? singleInsetEl.videoWidth
+          : singleInsetEl.naturalWidth || singleInsetEl.width;
+      const imh =
+        singleInsetEl instanceof HTMLVideoElement
+          ? singleInsetEl.videoHeight
+          : singleInsetEl.naturalHeight || singleInsetEl.height;
+      const natAspect = imw > 0 && imh > 0 ? imw / imh : marker.insetMedia.aspect;
+      const { width: logW, height: logH } = computeInsetBoxSize(natAspect, marker.insetMedia.scale, 112);
+      const halfW = (logW * cScale) / 2;
+      const halfH = (logH * cScale) / 2;
+      const ox = (Number.isFinite(marker.insetMedia.offsetX) ? (marker.insetMedia.offsetX as number) : 0) * cScale;
+      const oy = (Number.isFinite(marker.insetMedia.offsetY) ? (marker.insetMedia.offsetY as number) : 0) * cScale;
+      const safeCx = Math.max(halfW + 12, Math.min(width - halfW - 12, lx + ox));
+      const safeCy = Math.max(halfH + 12, Math.min(height - halfH - 12, ly + oy));
+      const edge = getRectEdgePoint(safeCx, safeCy, halfW, halfH, px, py);
+      ctx.save();
+      ctx.globalAlpha = eased;
+      drawConnectorShaft(edge.x, edge.y, px, py, marker.color, 0, endPad, mSize);
+      drawPointerTip(px, py, edge.x, edge.y, marker.color, pointerStyle, mSize);
+      drawInsetMediaFrame(ctx, singleInsetEl, marker, safeCx - ox, safeCy - oy, 0, cScale, 112, true, seqNum);
+      ctx.restore();
+      return;
+    }
+
     // Compact circle readout (default)
     if (project.calloutStyle === 'circle') {
       const baseR = (isLatest ? 40 : 35) * cScale;
@@ -1413,6 +1652,38 @@ export function renderCompositionFrame({
       );
       ctx.restore();
     }
+  });
+
+  // User-drawn Dashed Lines (single mode, multi-point & media-locked)
+  (project.dashedLines ?? []).forEach((line) => {
+    if (!isAnnotationVisibleAt(line.appearTime, line.displayDuration, currentTime, project.duration)) {
+      return;
+    }
+    const effPts = getEffectiveDashedLinePoints(line, mediaTransform, mediaAspect);
+    const canvasPts = effPts.map((pt) => {
+      const p = projectPointToCamera(pt.x, pt.y, zoomCam);
+      return {
+        x: (p.x / 100) * width,
+        y: (p.y / 100) * height,
+      };
+    });
+    drawDashedLineOnCanvas(ctx, canvasPts, line, Math.max(0.85, uiScale * 1.15));
+  });
+
+  // User Text Boxes (single mode)
+  (project.textBoxes ?? []).forEach((tb) => {
+    if (!isAnnotationVisibleAt(tb.appearTime, tb.displayDuration, currentTime, project.duration)) {
+      return;
+    }
+    const p = projectPointToCamera(tb.x, tb.y, zoomCam);
+    drawTextBoxOnCanvas(
+      ctx,
+      (p.x / 100) * width,
+      (p.y / 100) * height,
+      tb,
+      Math.max(0.8, uiScale * 1.1),
+      width * 0.78
+    );
   });
 
   // Subtle cinematic zoom-focus corner brackets & magnification badge while zoomed in

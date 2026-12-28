@@ -1,5 +1,5 @@
-import type { MarkerPoint, MediaTransform } from '../types';
-import { DEFAULT_MEDIA_TRANSFORM } from '../types';
+import type { DashedLineAnnotation, MarkerPoint, MediaTransform } from '../types';
+import { DEFAULT_MEDIA_TRANSFORM, getDashedLinePoints } from '../types';
 
 export interface MediaAnchor {
   u: number; // Normalized media-local X (-0.5..0.5 from media center)
@@ -121,4 +121,23 @@ export function getEffectiveMarkerCoords(
     labelX: label.x,
     labelY: label.y,
   };
+}
+
+/**
+ * Returns effective canonical stage % points for a multi-point dashed line.
+ * When lockedToMedia !== false and a point has a saved media anchor, it projects straight from the image!
+ */
+export function getEffectiveDashedLinePoints(
+  line: DashedLineAnnotation,
+  mt: MediaTransform | undefined,
+  mediaAspect: number
+): Array<{ x: number; y: number }> {
+  const pts = getDashedLinePoints(line);
+  const isLocked = line.lockedToMedia !== false;
+  return pts.map((pt) => {
+    if (isLocked && pt.anchor && Number.isFinite(pt.anchor.u) && Number.isFinite(pt.anchor.v)) {
+      return mediaAnchorToStagePct(pt.anchor, mt, mediaAspect);
+    }
+    return { x: pt.x, y: pt.y };
+  });
 }
