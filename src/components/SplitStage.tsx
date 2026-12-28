@@ -265,6 +265,22 @@ export function SplitStage({
   const [activeTextPopupId, setActiveTextPopupId] = useState<string | null>(null);
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
   const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
+  const [showLineBuilderModal, setShowLineBuilderModal] = useState(false);
+  const [lineBuilderTargetId, setLineBuilderTargetId] = useState<string | null>(null);
+  const [lineShape, setLineShape] = useState<'line' | 'L' | 'rect' | 'u'>('rect');
+  const [lineWidthPct, setLineWidthPct] = useState<string>('24');
+  const [lineHeightPct, setLineHeightPct] = useState<string>('26');
+  const [lineLengthPct, setLineLengthPct] = useState<string>('24');
+  const [lineAngleDeg, setLineAngleDeg] = useState<string>('0');
+  const [lineCenterX, setLineCenterX] = useState<string>('50');
+  const [lineCenterY, setLineCenterY] = useState<string>('50');
+  const [lineFlipX, setLineFlipX] = useState(false);
+  const [lineFlipY, setLineFlipY] = useState(false);
+  const [lineBuilderColor, setLineBuilderColor] = useState<string>('#F59E0B');
+  const [lineBuilderStroke, setLineBuilderStroke] = useState<number>(3.5);
+  const [lineBuilderArrowEnd, setLineBuilderArrowEnd] = useState(false);
+  const [appendSegLenPct, setAppendSegLenPct] = useState<string>('12');
+  const [appendSegAngleDeg, setAppendSegAngleDeg] = useState<string>('0');
 
   const onMoveMarkerPartRef = useRef(onMoveMarkerPart);
   const onSelectMarkerRef = useRef(onSelectMarker);
@@ -305,12 +321,22 @@ export function SplitStage({
   }, []);
 
   useEffect(() => {
-    if (!timingPopupMarkerId && !activeLinePopupId && !activeTextPopupId && !isDrawingLineMode) return;
+    if (
+      !timingPopupMarkerId &&
+      !activeLinePopupId &&
+      !activeTextPopupId &&
+      !isDrawingLineMode &&
+      !showLineBuilderModal
+    ) {
+      return;
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setTimingPopupMarkerId(null);
         setActiveLinePopupId(null);
         setActiveTextPopupId(null);
+        setShowLineBuilderModal(false);
+        setLineBuilderTargetId(null);
         setIsDrawingLineMode(false);
         setDraftPoints([]);
         setDraftCursor(null);
@@ -319,7 +345,13 @@ export function SplitStage({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [timingPopupMarkerId, activeLinePopupId, activeTextPopupId, isDrawingLineMode]);
+  }, [
+    timingPopupMarkerId,
+    activeLinePopupId,
+    activeTextPopupId,
+    isDrawingLineMode,
+    showLineBuilderModal,
+  ]);
 
   useEffect(() => {
     if (editingMarkerId && inlineInputRef.current) {
@@ -894,6 +926,214 @@ export function SplitStage({
     [currentTime, draftPoints, mediaAspect, project.duration]
   );
 
+  const buildShapeVertices = useCallback(
+    (opts: {
+      shape: 'line' | 'L' | 'rect' | 'u';
+      widthPct: number;
+      heightPct: number;
+      lengthPct: number;
+      angleDeg: number;
+      cx: number;
+      cy: number;
+      flipX: boolean;
+      flipY: boolean;
+    }): Array<{ x: number; y: number }> => {
+      const safeCx = clampPct(Number.isFinite(opts.cx) ? opts.cx : 50, 5, 95);
+      const safeCy = clampPct(Number.isFinite(opts.cy) ? opts.cy : 50, 5, 95);
+      const w = Math.max(2, Math.min(96, Number.isFinite(opts.widthPct) ? opts.widthPct : 24));
+      const h = Math.max(2, Math.min(96, Number.isFinite(opts.heightPct) ? opts.heightPct : 24));
+      const len = Math.max(2, Math.min(96, Number.isFinite(opts.lengthPct) ? opts.lengthPct : 24));
+      const ang = Number.isFinite(opts.angleDeg) ? opts.angleDeg : 0;
+
+      let raw: Array<{ x: number; y: number }>;
+      if (opts.shape === 'line') {
+        const rad = (ang * Math.PI) / 180;
+        // Aspect-aware projection so typed angle & length look visually accurate on 16:9 canvas
+        const dx = (Math.cos(rad) * len) / 2;
+        const dy = (Math.sin(rad) * len * (16 / 9)) / 2;
+        raw = [
+          { x: safeCx - dx, y: safeCy - dy },
+          { x: safeCx + dx, y: safeCy + dy },
+        ];
+      } else if (opts.shape === 'L') {
+        const hw = w / 2;
+        const hh = h / 2;
+        const sx = opts.flipX ? -1 : 1;
+        const sy = opts.flipY ? -1 : 1;
+        raw = [
+          { x: safeCx - sx * hw, y: safeCy - sy * hh },
+          { x: safeCx - sx * hw, y: safeCy + sy * hh },
+          { x: safeCx + sx * hw, y: safeCy + sy * hh },
+        ];
+      } else if (opts.shape === 'u') {
+        const hw = w / 2;
+        const hh = h / 2;
+        const sy = opts.flipY ? -1 : 1;
+        raw = [
+          { x: safeCx - hw, y: safeCy - sy * hh },
+          { x: safeCx - hw, y: safeCy + sy * hh },
+          { x: safeCx + hw, y: safeCy + sy * hh },
+          { x: safeCx + hw, y: safeCy - sy * hh },
+        ];
+      } else {
+        const hw = w / 2;
+        const hh = h / 2;
+        raw = [
+          { x: safeCx - hw, y: safeCy - hh },
+          { x: safeCx + hw, y: safeCy - hh },
+          { x: safeCx + hw, y: safeCy + hh },
+          { x: safeCx - hw, y: safeCy + hh },
+          { x: safeCx - hw, y: safeCy - hh },
+        ];
+      }
+
+      // Shift shape back inside canvas bounds before clamping individual points to preserve dimensions
+      const minX = Math.min(...raw.map((p) => p.x));
+      const maxX = Math.max(...raw.map((p) => p.x));
+      const minY = Math.min(...raw.map((p) => p.y));
+      const maxY = Math.max(...raw.map((p) => p.y));
+      let shiftX = 0;
+      let shiftY = 0;
+      if (minX < 1) shiftX = 1 - minX;
+      else if (maxX > 99) shiftX = 99 - maxX;
+      if (minY < 1) shiftY = 1 - minY;
+      else if (maxY > 99) shiftY = 99 - maxY;
+
+      return raw.map((p) => ({
+        x: clampPct(Number((p.x + shiftX).toFixed(2)), 1, 99),
+        y: clampPct(Number((p.y + shiftY).toFixed(2)), 1, 99),
+      }));
+    },
+    []
+  );
+
+  const openLineBuilder = useCallback(
+    (targetLine?: DashedLineAnnotation) => {
+      if (isPlacementMode) onTogglePlacementMode();
+      setTimingPopupMarkerId(null);
+      setActiveTextPopupId(null);
+      setActiveLinePopupId(null);
+      setIsDrawingLineMode(false);
+      setDraftPoints([]);
+      setDraftCursor(null);
+      setAppendingLineId(null);
+
+      if (targetLine) {
+        const effPts = getEffectiveDashedLinePoints(targetLine, mtRef.current, mediaAspect);
+        const xs = effPts.map((p) => p.x);
+        const ys = effPts.map((p) => p.y);
+        const minX = Math.min(...xs);
+        const maxX = Math.max(...xs);
+        const minY = Math.min(...ys);
+        const maxY = Math.max(...ys);
+        const cx = (minX + maxX) / 2;
+        const cy = (minY + maxY) / 2;
+        const spanW = Math.max(2, maxX - minX);
+        const spanH = Math.max(2, maxY - minY);
+        setLineBuilderTargetId(targetLine.id);
+        setLineCenterX(cx.toFixed(1));
+        setLineCenterY(cy.toFixed(1));
+        setLineWidthPct(spanW.toFixed(1));
+        setLineHeightPct(spanH.toFixed(1));
+        if (effPts.length === 2) {
+          const dx = effPts[1].x - effPts[0].x;
+          const dy = (effPts[1].y - effPts[0].y) / (16 / 9);
+          const dist = Math.hypot(dx, dy);
+          let deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+          if (deg < 0) deg += 360;
+          setLineShape('line');
+          setLineLengthPct(Math.max(2, dist).toFixed(1));
+          setLineAngleDeg(Math.round(deg).toString());
+        } else if (effPts.length === 3) {
+          setLineShape('L');
+        } else if (effPts.length === 4) {
+          setLineShape('u');
+        } else {
+          setLineShape('rect');
+        }
+        setLineBuilderColor(targetLine.color);
+        setLineBuilderStroke(targetLine.strokeWidth);
+        setLineBuilderArrowEnd(Boolean(targetLine.arrowEnd));
+      } else {
+        const vpCenter = unprojectPointFromCamera(50, 50, zoomCamRef.current);
+        setLineBuilderTargetId(null);
+        setLineCenterX(clampPct(vpCenter.x, 8, 92).toFixed(1));
+        setLineCenterY(clampPct(vpCenter.y, 8, 92).toFixed(1));
+        setLineBuilderArrowEnd(false);
+      }
+      setShowLineBuilderModal(true);
+    },
+    [isPlacementMode, mediaAspect, onTogglePlacementMode]
+  );
+
+  const handleConfirmLineBuilder = useCallback(() => {
+    const verts = buildShapeVertices({
+      shape: lineShape,
+      widthPct: parseFloat(lineWidthPct),
+      heightPct: parseFloat(lineHeightPct),
+      lengthPct: parseFloat(lineLengthPct),
+      angleDeg: parseFloat(lineAngleDeg),
+      cx: parseFloat(lineCenterX),
+      cy: parseFloat(lineCenterY),
+      flipX: lineFlipX,
+      flipY: lineFlipY,
+    });
+    const anchored: DashedLinePoint[] = verts.map((pt) => ({
+      x: pt.x,
+      y: pt.y,
+      anchor: stagePctToMediaAnchor(pt.x, pt.y, mtRef.current, mediaAspect),
+    }));
+
+    if (lineBuilderTargetId) {
+      onUpdateDashedLineRef.current(lineBuilderTargetId, {
+        ...buildDashedLinePatchFromPoints(anchored),
+        lockedToMedia: true,
+        color: lineBuilderColor,
+        strokeWidth: lineBuilderStroke,
+        arrowEnd: lineBuilderArrowEnd,
+      });
+      setSelectedLineId(lineBuilderTargetId);
+    } else {
+      const added = onAddDashedLineRef.current({
+        ...buildDashedLinePatchFromPoints(anchored),
+        lockedToMedia: true,
+        color: lineBuilderColor,
+        strokeWidth: lineBuilderStroke,
+        dashLength: 10,
+        gapLength: 7,
+        arrowEnd: lineBuilderArrowEnd,
+        appearTime: Number(Math.max(0, Math.min(project.duration - 0.5, currentTime)).toFixed(1)),
+        displayDuration: Number(
+          Math.max(
+            1,
+            Math.min(project.duration, Math.min(5, project.duration - currentTime || project.duration))
+          ).toFixed(1)
+        ),
+      });
+      setSelectedLineId(added.id);
+    }
+    setShowLineBuilderModal(false);
+    setLineBuilderTargetId(null);
+  }, [
+    buildShapeVertices,
+    currentTime,
+    lineAngleDeg,
+    lineBuilderArrowEnd,
+    lineBuilderColor,
+    lineBuilderStroke,
+    lineBuilderTargetId,
+    lineCenterX,
+    lineCenterY,
+    lineFlipX,
+    lineFlipY,
+    lineHeightPct,
+    lineLengthPct,
+    lineShape,
+    lineWidthPct,
+    mediaAspect,
+    project.duration,
+  ]);
+
   const beginNewDashedLineDraw = useCallback(
     (startClientX: number, startClientY: number) => {
       lineDrawCleanupRef.current?.();
@@ -1405,18 +1645,11 @@ export function SplitStage({
                 setAppendingLineId(null);
                 return;
               }
-              if (isPlacementMode) onTogglePlacementMode();
-              setTimingPopupMarkerId(null);
-              setActiveTextPopupId(null);
-              setActiveLinePopupId(null);
-              setDraftPoints([]);
-              setDraftCursor(null);
-              setAppendingLineId(null);
-              setIsDrawingLineMode(true);
+              openLineBuilder();
             }}
-            title="ลากเส้นปะบนภาพ"
+            title="เพิ่มเส้นปะด้วยการพิมพ์ระยะหรือรูปทรง"
             className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border text-xs font-medium cursor-pointer whitespace-nowrap ${
-              isDrawingLineMode
+              isDrawingLineMode || showLineBuilderModal
                 ? 'border-cyan-400 bg-cyan-500 text-slate-950 font-semibold'
                 : 'border-slate-700 bg-slate-900/90 text-slate-200 hover:border-cyan-400/70 hover:text-cyan-200'
             }`}
@@ -1516,13 +1749,7 @@ export function SplitStage({
                       type="button"
                       onClick={() => {
                         setIsAddMenuOpen(false);
-                        setTimingPopupMarkerId(null);
-                        setActiveTextPopupId(null);
-                        setActiveLinePopupId(null);
-                        setDraftPoints([]);
-                        setDraftCursor(null);
-                        setAppendingLineId(null);
-                        setIsDrawingLineMode(true);
+                        openLineBuilder();
                       }}
                       className="flex items-center justify-center gap-1.5 px-2 py-2 rounded-lg bg-slate-900 border border-slate-700 text-cyan-200 font-medium text-xs hover:bg-slate-800 cursor-pointer"
                     >
@@ -1538,7 +1765,7 @@ export function SplitStage({
                           strokeDasharray="3.5 3"
                         />
                       </svg>
-                      ลากเส้นปะ
+                      เส้นปะ / รูปทรง
                     </button>
                   </div>
                 </div>
@@ -4089,6 +4316,105 @@ export function SplitStage({
                               </span>
                             ))}
                           </div>
+                          <div className="rounded-lg bg-slate-900/90 border border-slate-700/80 p-2.5 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-medium text-cyan-200">
+                                ต่อเส้นตามระยะ (พิมพ์ตัวเลข)
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => openLineBuilder(line)}
+                                className="h-6 px-2 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 text-[10px] font-medium cursor-pointer"
+                              >
+                                เปลี่ยนรูปทรง
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                              <label className="block space-y-1">
+                                <span className="text-[10px] text-slate-400">ความยาว (%)</span>
+                                <input
+                                  type="number"
+                                  inputMode="decimal"
+                                  min={1}
+                                  max={90}
+                                  step={1}
+                                  value={appendSegLenPct}
+                                  onChange={(e) => setAppendSegLenPct(e.target.value)}
+                                  className="w-full h-8 px-2 rounded-md bg-[#090D14] border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-cyan-400"
+                                />
+                              </label>
+                              <label className="block space-y-1">
+                                <span className="text-[10px] text-slate-400">มุม (°)</span>
+                                <input
+                                  type="number"
+                                  inputMode="decimal"
+                                  step={5}
+                                  value={appendSegAngleDeg}
+                                  onChange={(e) => setAppendSegAngleDeg(e.target.value)}
+                                  className="w-full h-8 px-2 rounded-md bg-[#090D14] border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-cyan-400"
+                                />
+                              </label>
+                            </div>
+                            <div className="grid grid-cols-4 gap-1">
+                              {[
+                                { label: '→ 0°', val: '0' },
+                                { label: '↓ 90°', val: '90' },
+                                { label: '← 180°', val: '180' },
+                                { label: '↑ 270°', val: '270' },
+                              ].map((dir) => (
+                                <button
+                                  key={dir.val}
+                                  type="button"
+                                  onClick={() => setAppendSegAngleDeg(dir.val)}
+                                  className={`h-7 rounded-md border text-[10px] font-mono cursor-pointer ${
+                                    appendSegAngleDeg === dir.val
+                                      ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                                      : 'bg-[#090D14] border-slate-800 text-slate-400 hover:text-slate-200'
+                                  }`}
+                                >
+                                  {dir.label}
+                                </button>
+                              ))}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const last = effPts[effPts.length - 1] ?? { x: 50, y: 50 };
+                                const len = Math.max(1, Math.min(90, parseFloat(appendSegLenPct) || 10));
+                                const ang = parseFloat(appendSegAngleDeg) || 0;
+                                const rad = (ang * Math.PI) / 180;
+                                const nextX = clampPct(Number((last.x + Math.cos(rad) * len).toFixed(2)), 1, 99);
+                                const nextY = clampPct(
+                                  Number((last.y + Math.sin(rad) * len * (16 / 9)).toFixed(2)),
+                                  1,
+                                  99
+                                );
+                                const raw = getDashedLinePoints(line);
+                                const merged: DashedLinePoint[] = raw.map((rp, i) => ({
+                                  x: effPts[i]?.x ?? rp.x,
+                                  y: effPts[i]?.y ?? rp.y,
+                                  anchor:
+                                    rp.anchor ??
+                                    stagePctToMediaAnchor(
+                                      effPts[i]?.x ?? rp.x,
+                                      effPts[i]?.y ?? rp.y,
+                                      mtRef.current,
+                                      mediaAspect
+                                    ),
+                                }));
+                                merged.push({
+                                  x: nextX,
+                                  y: nextY,
+                                  anchor: stagePctToMediaAnchor(nextX, nextY, mtRef.current, mediaAspect),
+                                });
+                                onUpdateDashedLine(line.id, buildDashedLinePatchFromPoints(merged));
+                              }}
+                              className="w-full h-8 rounded-md bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/60 text-cyan-100 text-[11px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              ต่อเส้นตามค่าที่พิมพ์
+                            </button>
+                          </div>
                           <button
                             type="button"
                             onClick={() => {
@@ -4190,6 +4516,363 @@ export function SplitStage({
                     className="flex-1 h-10 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs cursor-pointer"
                   >
                     เสร็จสิ้น
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Numeric Dashed Line / Shape Builder Bottom Sheet (phone-friendly exact dimensions) */}
+        {showLineBuilderModal && (() => {
+          const previewVerts = buildShapeVertices({
+            shape: lineShape,
+            widthPct: parseFloat(lineWidthPct),
+            heightPct: parseFloat(lineHeightPct),
+            lengthPct: parseFloat(lineLengthPct),
+            angleDeg: parseFloat(lineAngleDeg),
+            cx: parseFloat(lineCenterX),
+            cy: parseFloat(lineCenterY),
+            flipX: lineFlipX,
+            flipY: lineFlipY,
+          });
+          const polyPoints = previewVerts
+            .map((p) => `${(p.x / 100) * 160},${(p.y / 100) * 90}`)
+            .join(' ');
+          const lastPrev = previewVerts[previewVerts.length - 1];
+          const prevPrev = previewVerts[previewVerts.length - 2];
+          let arrowPoly = '';
+          if (lineBuilderArrowEnd && lastPrev && prevPrev) {
+            const ax = (lastPrev.x / 100) * 160;
+            const ay = (lastPrev.y / 100) * 90;
+            const bx = (prevPrev.x / 100) * 160;
+            const by = (prevPrev.y / 100) * 90;
+            const ang = Math.atan2(ay - by, ax - bx);
+            const headLen = 6;
+            const p1 = `${ax - Math.cos(ang - 0.5) * headLen},${ay - Math.sin(ang - 0.5) * headLen}`;
+            const p2 = `${ax - Math.cos(ang + 0.5) * headLen},${ay - Math.sin(ang + 0.5) * headLen}`;
+            arrowPoly = `${ax},${ay} ${p1} ${p2}`;
+          }
+          const shapeItems: Array<{ id: 'line' | 'L' | 'rect' | 'u'; label: string }> = [
+            { id: 'line', label: 'เส้นตรง' },
+            { id: 'L', label: 'ตัว L' },
+            { id: 'rect', label: 'สี่เหลี่ยม' },
+            { id: 'u', label: 'ตัว U' },
+          ];
+          return (
+            <div
+              data-marker-interactive="true"
+              onClick={() => {
+                setShowLineBuilderModal(false);
+                setLineBuilderTargetId(null);
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+              className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-[2px] p-0 sm:p-4"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full sm:max-w-[430px] max-h-[88dvh] flex flex-col rounded-t-2xl sm:rounded-2xl bg-[#0D121C] border border-slate-700 shadow-2xl overflow-hidden"
+              >
+                <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-800 shrink-0">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">
+                      {lineBuilderTargetId ? 'เปลี่ยนรูปทรง / ระยะเส้นปะ' : 'สร้างเส้นปะด้วยตัวเลข'}
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      พิมพ์ขนาดที่ต้องการได้เลย แล้วลากย้ายบนภาพภายหลังได้อิสระ
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowLineBuilderModal(false);
+                      setLineBuilderTargetId(null);
+                    }}
+                    aria-label="ปิดหน้าต่างสร้างเส้นปะ"
+                    className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 inline-flex items-center justify-center text-slate-300 cursor-pointer shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-3.5">
+                  {/* Live 16:9 Preview */}
+                  <div className="rounded-xl bg-[#080C12] border border-slate-800 p-2">
+                    <svg
+                      viewBox="0 0 160 90"
+                      className="w-full h-auto block rounded-lg bg-[#0B111A]"
+                      aria-label="ตัวอย่างรูปทรงเส้นปะบนสัดส่วน 16:9"
+                    >
+                      <defs>
+                        <pattern id="lb-grid" width="16" height="16" patternUnits="userSpaceOnUse">
+                          <path
+                            d="M 16 0 L 0 0 0 16"
+                            fill="none"
+                            stroke="rgba(148,163,184,0.12)"
+                            strokeWidth="0.6"
+                          />
+                        </pattern>
+                      </defs>
+                      <rect width="160" height="90" fill="url(#lb-grid)" />
+                      <line x1="80" y1="0" x2="80" y2="90" stroke="rgba(148,163,184,0.16)" strokeWidth="0.6" strokeDasharray="2 2" />
+                      <line x1="0" y1="45" x2="160" y2="45" stroke="rgba(148,163,184,0.16)" strokeWidth="0.6" strokeDasharray="2 2" />
+                      <polyline
+                        points={polyPoints}
+                        fill="none"
+                        stroke={lineBuilderColor}
+                        strokeWidth={Math.max(1.2, lineBuilderStroke * 0.55)}
+                        strokeDasharray="4 3"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      {arrowPoly && <polygon points={arrowPoly} fill={lineBuilderColor} />}
+                      {previewVerts.map((pt, idx) => (
+                        <circle
+                          key={`pv-${idx}`}
+                          cx={(pt.x / 100) * 160}
+                          cy={(pt.y / 100) * 90}
+                          r={1.9}
+                          fill="#FFFFFF"
+                          stroke={lineBuilderColor}
+                          strokeWidth="0.9"
+                        />
+                      ))}
+                    </svg>
+                    <div className="flex items-center justify-between px-1 pt-1.5 text-[10px] text-slate-400 font-mono">
+                      <span>ตัวอย่างบนสัดส่วนภาพ 16:9</span>
+                      <span className="text-cyan-300">{previewVerts.length} จุด</span>
+                    </div>
+                  </div>
+
+                  {/* Shape selector */}
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {shapeItems.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setLineShape(item.id)}
+                        className={`h-10 rounded-xl border text-xs font-semibold cursor-pointer ${
+                          lineShape === item.id
+                            ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                            : 'bg-[#090D14] border-slate-800 text-slate-300 hover:border-slate-600'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Dimension Inputs */}
+                  {lineShape === 'line' ? (
+                    <div className="space-y-2.5 rounded-xl bg-[#090D14] border border-slate-800 p-3">
+                      <div className="grid grid-cols-2 gap-3">
+                        <label className="block space-y-1">
+                          <span className="text-[11px] text-slate-300">ความยาว (% จอ)</span>
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            min={2}
+                            max={96}
+                            step={1}
+                            value={lineLengthPct}
+                            onChange={(e) => setLineLengthPct(e.target.value)}
+                            className="w-full h-10 px-3 rounded-lg bg-[#0D121C] border border-slate-700 text-sm font-mono text-white focus:outline-none focus:border-cyan-400"
+                          />
+                        </label>
+                        <label className="block space-y-1">
+                          <span className="text-[11px] text-slate-300">มุมเอียง (°)</span>
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            step={5}
+                            value={lineAngleDeg}
+                            onChange={(e) => setLineAngleDeg(e.target.value)}
+                            className="w-full h-10 px-3 rounded-lg bg-[#0D121C] border border-slate-700 text-sm font-mono text-white focus:outline-none focus:border-cyan-400"
+                          />
+                        </label>
+                      </div>
+                      <div className="grid grid-cols-5 gap-1">
+                        {['0', '45', '90', '180', '270'].map((deg) => (
+                          <button
+                            key={deg}
+                            type="button"
+                            onClick={() => setLineAngleDeg(deg)}
+                            className={`h-8 rounded-lg border text-[11px] font-mono cursor-pointer ${
+                              lineAngleDeg === deg
+                                ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                                : 'bg-[#0D121C] border-slate-800 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {deg}°
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5 rounded-xl bg-[#090D14] border border-slate-800 p-3">
+                      <div className="grid grid-cols-2 gap-3">
+                        <label className="block space-y-1">
+                          <span className="text-[11px] text-slate-300">ความกว้าง (% แนวนอน)</span>
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            min={2}
+                            max={96}
+                            step={1}
+                            value={lineWidthPct}
+                            onChange={(e) => setLineWidthPct(e.target.value)}
+                            className="w-full h-10 px-3 rounded-lg bg-[#0D121C] border border-slate-700 text-sm font-mono text-white focus:outline-none focus:border-cyan-400"
+                          />
+                        </label>
+                        <label className="block space-y-1">
+                          <span className="text-[11px] text-slate-300">ความสูง (% แนวตั้ง)</span>
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            min={2}
+                            max={96}
+                            step={1}
+                            value={lineHeightPct}
+                            onChange={(e) => setLineHeightPct(e.target.value)}
+                            className="w-full h-10 px-3 rounded-lg bg-[#0D121C] border border-slate-700 text-sm font-mono text-white focus:outline-none focus:border-cyan-400"
+                          />
+                        </label>
+                      </div>
+                      {(lineShape === 'L' || lineShape === 'u') && (
+                        <div className="grid grid-cols-2 gap-2">
+                          {lineShape === 'L' && (
+                            <button
+                              type="button"
+                              onClick={() => setLineFlipX((v) => !v)}
+                              className={`h-8 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                                lineFlipX
+                                  ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                                  : 'bg-[#0D121C] border-slate-700 text-slate-300'
+                              }`}
+                            >
+                              พลิกซ้าย-ขวา: {lineFlipX ? 'กลับด้าน' : 'ปกติ'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setLineFlipY((v) => !v)}
+                            className={`h-8 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                              lineShape === 'u' ? 'col-span-2' : ''
+                            } ${
+                              lineFlipY
+                                ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                                : 'bg-[#0D121C] border-slate-700 text-slate-300'
+                            }`}
+                          >
+                            พลิกบน-ล่าง: {lineFlipY ? 'คว่ำ / กลับด้าน' : 'ปกติ'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Center Position */}
+                  <div className="grid grid-cols-2 gap-3">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-slate-400">ตำแหน่งกลาง X (%)</span>
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        min={5}
+                        max={95}
+                        step={1}
+                        value={lineCenterX}
+                        onChange={(e) => setLineCenterX(e.target.value)}
+                        className="w-full h-9 px-3 rounded-lg bg-[#090D14] border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-cyan-400"
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-slate-400">ตำแหน่งกลาง Y (%)</span>
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        min={5}
+                        max={95}
+                        step={1}
+                        value={lineCenterY}
+                        onChange={(e) => setLineCenterY(e.target.value)}
+                        className="w-full h-9 px-3 rounded-lg bg-[#090D14] border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-cyan-400"
+                      />
+                    </label>
+                  </div>
+
+                  {/* Color & Thickness */}
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap gap-2">
+                      {ANNOTATION_COLORS.map((hex) => (
+                        <button
+                          key={`lb-${hex}`}
+                          type="button"
+                          onClick={() => setLineBuilderColor(hex)}
+                          aria-label={`เลือกสี ${hex}`}
+                          className={`w-7 h-7 rounded-full border-2 cursor-pointer ${
+                            lineBuilderColor.toUpperCase() === hex.toUpperCase()
+                              ? 'border-white scale-110'
+                              : 'border-slate-700'
+                          }`}
+                          style={{ backgroundColor: hex }}
+                        />
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <div className="flex-1 space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-slate-400">ความหนาเส้น</span>
+                          <span className="font-mono text-amber-300">{lineBuilderStroke.toFixed(1)} px</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={1.5}
+                          max={10}
+                          step={0.5}
+                          value={lineBuilderStroke}
+                          onChange={(e) => setLineBuilderStroke(Number(e.target.value))}
+                          className="studio-slider w-full"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setLineBuilderArrowEnd((v) => !v)}
+                        className={`h-9 px-3 rounded-lg border text-[11px] font-semibold cursor-pointer shrink-0 ${
+                          lineBuilderArrowEnd
+                            ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                            : 'bg-[#090D14] border-slate-700 text-slate-300'
+                        }`}
+                      >
+                        ลูกศร: {lineBuilderArrowEnd ? 'เปิด' : 'ปิด'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 px-4 py-3 border-t border-slate-800 shrink-0">
+                  {!lineBuilderTargetId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowLineBuilderModal(false);
+                        setLineBuilderTargetId(null);
+                        setDraftPoints([]);
+                        setDraftCursor(null);
+                        setAppendingLineId(null);
+                        setIsDrawingLineMode(true);
+                      }}
+                      className="h-10 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium cursor-pointer whitespace-nowrap"
+                    >
+                      แตะจุดบนภาพ
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleConfirmLineBuilder}
+                    className="flex-1 h-10 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs cursor-pointer"
+                  >
+                    {lineBuilderTargetId ? 'ใช้รูปทรงนี้แทน' : 'เพิ่มเส้นปะ'}
                   </button>
                 </div>
               </div>
