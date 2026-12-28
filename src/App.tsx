@@ -21,11 +21,13 @@ import { tickEngine } from './audio/tickEngine';
 import { bgmEngine } from './audio/bgmEngine';
 import type {
   BgmTrackId,
+  DashedLineAnnotation,
   InsetMedia,
   MarkerPoint,
   MediaAsset,
   MediaTransform,
   StudioProject,
+  TextBoxAnnotation,
   TickProfile,
 } from './types';
 import {
@@ -201,6 +203,12 @@ function loadInitialProject(): StudioProject {
       media: validMedia,
       mediaTransform: loadedTransform,
       markers: cleanMarkers,
+      textBoxes: Array.isArray(parsed.textBoxes)
+        ? parsed.textBoxes.filter((tb) => tb && typeof tb.id === 'string')
+        : [],
+      dashedLines: Array.isArray(parsed.dashedLines)
+        ? parsed.dashedLines.filter((dl) => dl && typeof dl.id === 'string')
+        : [],
       stageLayout: parsed.stageLayout === 'single' ? 'single' : 'split',
       overviewSplitPct: clampSplitPct(migratedSplitPct),
       rightViewRotation:
@@ -1030,6 +1038,86 @@ export default function App() {
     []
   );
 
+  const handleAddTextBox = useCallback(
+    (x = 50, y = 45): TextBoxAnnotation => {
+      const tb: TextBoxAnnotation = {
+        id: `tb-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        text: 'ข้อความอธิบาย',
+        x: Number(Math.max(5, Math.min(95, x)).toFixed(1)),
+        y: Number(Math.max(8, Math.min(92, y)).toFixed(1)),
+        color: '#FFFFFF',
+        bgColor: '#090D14',
+        bgOpacity: 0.85,
+        fontSize: 18,
+        bold: true,
+        border: true,
+        appearTime: Number(Math.max(0, Math.min(project.duration - 0.5, currentTime)).toFixed(1)),
+        displayDuration: Number(
+          Math.max(1, Math.min(project.duration, Math.min(5, project.duration - currentTime || project.duration))).toFixed(1)
+        ),
+      };
+      setProject((prev) => ({
+        ...prev,
+        textBoxes: [...(prev.textBoxes ?? []), tb],
+      }));
+      showToast('เพิ่มกล่องข้อความแล้ว · ลากย้ายหรือแตะเพื่อแก้ไขข้อความ');
+      return tb;
+    },
+    [currentTime, project.duration, showToast]
+  );
+
+  const handleUpdateTextBox = useCallback((id: string, patch: Partial<TextBoxAnnotation>) => {
+    setProject((prev) => ({
+      ...prev,
+      textBoxes: (prev.textBoxes ?? []).map((tb) => (tb.id === id ? { ...tb, ...patch } : tb)),
+    }));
+  }, []);
+
+  const handleDeleteTextBox = useCallback(
+    (id: string) => {
+      setProject((prev) => ({
+        ...prev,
+        textBoxes: (prev.textBoxes ?? []).filter((tb) => tb.id !== id),
+      }));
+      showToast('ลบกล่องข้อความแล้ว');
+    },
+    [showToast]
+  );
+
+  const handleAddDashedLine = useCallback(
+    (line: Omit<DashedLineAnnotation, 'id'>): DashedLineAnnotation => {
+      const dl: DashedLineAnnotation = {
+        ...line,
+        id: `dl-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      };
+      setProject((prev) => ({
+        ...prev,
+        dashedLines: [...(prev.dashedLines ?? []), dl],
+      }));
+      showToast('เพิ่มเส้นปะแล้ว · ลากจุด/ขยับทั้งเส้นหรือลบได้ทุกเมื่อ');
+      return dl;
+    },
+    [showToast]
+  );
+
+  const handleUpdateDashedLine = useCallback((id: string, patch: Partial<DashedLineAnnotation>) => {
+    setProject((prev) => ({
+      ...prev,
+      dashedLines: (prev.dashedLines ?? []).map((dl) => (dl.id === id ? { ...dl, ...patch } : dl)),
+    }));
+  }, []);
+
+  const handleDeleteDashedLine = useCallback(
+    (id: string) => {
+      setProject((prev) => ({
+        ...prev,
+        dashedLines: (prev.dashedLines ?? []).filter((dl) => dl.id !== id),
+      }));
+      showToast('ลบเส้นปะแล้ว');
+    },
+    [showToast]
+  );
+
   const handleCycleSample = useCallback(() => {
     const nextIdx = (sampleIndex + 1) % SAMPLE_SCENES.length;
     const sample = SAMPLE_SCENES[nextIdx];
@@ -1111,6 +1199,8 @@ export default function App() {
         media: config.media,
         mediaTransform: { ...DEFAULT_MEDIA_TRANSFORM },
         markers: [],
+        textBoxes: [],
+        dashedLines: [],
         rightViewRotation: 0,
         splitViewBox: { x: 50, y: 50, boxWidthPct: 60 },
       });
@@ -1482,6 +1572,12 @@ export default function App() {
             onUploadInsetMedia={handleUploadInsetMedia}
             onUpdateInsetMedia={handleUpdateInsetMedia}
             onRemoveInsetMedia={(id) => handleUpdateMarker(id, { insetMedia: null })}
+            onAddTextBox={handleAddTextBox}
+            onUpdateTextBox={handleUpdateTextBox}
+            onDeleteTextBox={handleDeleteTextBox}
+            onAddDashedLine={handleAddDashedLine}
+            onUpdateDashedLine={handleUpdateDashedLine}
+            onDeleteDashedLine={handleDeleteDashedLine}
           />
         ) : (
           <VideoStage
@@ -1556,6 +1652,8 @@ export default function App() {
             onUpdateMarkerZoom={handleUpdateMarkerZoom}
             onTestMarkerZoom={handleTestMarkerZoom}
             onUpdateInsetMedia={handleUpdateInsetMedia}
+            onUpdateTextBox={handleUpdateTextBox}
+            onUpdateDashedLine={handleUpdateDashedLine}
           />
         )}
 
@@ -1567,7 +1665,7 @@ export default function App() {
               onClick={() => setIsMenuOpen(false)}
               aria-hidden="true"
             />
-            <div className="fixed top-0 right-0 bottom-0 z-50 w-full max-w-[380px] shadow-2xl flex flex-col">
+            <div className="fixed top-0 right-0 bottom-0 z-50 w-full max-w-[380px] h-[100dvh] max-h-[100dvh] shadow-2xl flex flex-col">
               <MarkerInspector
                 project={project}
                 selectedMarkerId={selectedMarkerId}

@@ -162,6 +162,81 @@ export interface MarkerPoint {
   zoomFocus?: MarkerZoomFocus | null;
 }
 
+export interface TextBoxAnnotation {
+  id: string;
+  text: string;
+  /** Center X in canonical stage % (0..100) */
+  x: number;
+  /** Center Y in canonical stage % (0..100) */
+  y: number;
+  color: string;
+  bgColor?: string; // hex color or 'transparent'
+  bgOpacity?: number; // 0..1
+  fontSize: number; // 12..48 logical px
+  bold?: boolean;
+  border?: boolean;
+  appearTime: number;
+  displayDuration: number;
+}
+
+export interface DashedLinePoint {
+  /** Canonical stage X % (0..100) */
+  x: number;
+  /** Canonical stage Y % (0..100) */
+  y: number;
+  /** Normalized media-local anchor so the point stays locked to the image when moved/zoomed/rotated */
+  anchor?: { u: number; v: number };
+}
+
+export interface DashedLineAnnotation {
+  id: string;
+  /** Legacy start X in canonical stage % (0..100), kept synced with first point */
+  x1: number;
+  /** Legacy start Y in canonical stage % (0..100), kept synced with first point */
+  y1: number;
+  /** Legacy end X in canonical stage % (0..100), kept synced with last point */
+  x2: number;
+  /** Legacy end Y in canonical stage % (0..100), kept synced with last point */
+  y2: number;
+  /** Ordered list of 2+ points for multi-point dashed polyline */
+  points?: DashedLinePoint[];
+  /** When true (default), points stay anchored to the base image when image moves/zooms/rotates */
+  lockedToMedia?: boolean;
+  color: string;
+  strokeWidth: number; // 1.5..10 logical px
+  dashLength: number; // 4..28 logical px
+  gapLength: number; // 2..22 logical px
+  arrowEnd?: boolean;
+  appearTime: number;
+  displayDuration: number;
+}
+
+export function getDashedLinePoints(line: DashedLineAnnotation): DashedLinePoint[] {
+  if (Array.isArray(line.points) && line.points.length >= 2) {
+    return line.points.filter(
+      (p) => p && Number.isFinite(p.x) && Number.isFinite(p.y)
+    );
+  }
+  return [
+    { x: Number.isFinite(line.x1) ? line.x1 : 30, y: Number.isFinite(line.y1) ? line.y1 : 50 },
+    { x: Number.isFinite(line.x2) ? line.x2 : 70, y: Number.isFinite(line.y2) ? line.y2 : 50 },
+  ];
+}
+
+export function buildDashedLinePatchFromPoints(
+  points: DashedLinePoint[]
+): Pick<DashedLineAnnotation, 'points' | 'x1' | 'y1' | 'x2' | 'y2'> {
+  const first = points[0] ?? { x: 30, y: 50 };
+  const last = points[points.length - 1] ?? first;
+  return {
+    points,
+    x1: first.x,
+    y1: first.y,
+    x2: last.x,
+    y2: last.y,
+  };
+}
+
 export interface StudioProject {
   title: string;
   subtitle: string;
@@ -191,6 +266,8 @@ export interface StudioProject {
   media: MediaAsset;
   mediaTransform: MediaTransform;
   markers: MarkerPoint[];
+  textBoxes?: TextBoxAnnotation[];
+  dashedLines?: DashedLineAnnotation[];
 }
 
 export const MIN_MARKERS = 1;
@@ -411,6 +488,8 @@ export function createDefaultProject(): StudioProject {
     media: { ...sample.media },
     mediaTransform: { ...DEFAULT_MEDIA_TRANSFORM },
     markers: [],
+    textBoxes: [],
+    dashedLines: [],
   };
 }
 
@@ -505,3 +584,67 @@ export function createDefaultZoomFocus(
     transitionSec: DEFAULT_ZOOM_TRANSITION,
   };
 }
+
+export const ANNOTATION_COLORS = [
+  '#F59E0B', // amber
+  '#06B6D4', // cyan
+  '#10B981', // emerald
+  '#F43F5E', // rose
+  '#FFFFFF', // white
+  '#FDE047', // yellow
+  '#A855F7', // purple
+  '#F97316', // orange
+] as const;
+
+export function isAnnotationVisibleAt(
+  appearTime: number,
+  displayDuration: number,
+  currentTime: number,
+  projectDuration: number
+): boolean {
+  if (appearTime > projectDuration) return false;
+  const dur = Math.max(0.5, displayDuration ?? 4);
+  const end = Math.min(projectDuration, Number((appearTime + dur).toFixed(1)));
+  return currentTime >= appearTime && currentTime < end;
+}
+
+/**
+ * Compute where a ray from a box center (cx, cy) toward (tx, ty) exits the axis-aligned rectangle.
+ */
+export function getRectEdgePoint(
+  cx: number,
+  cy: number,
+  halfW: number,
+  halfH: number,
+  tx: number,
+  ty: number
+): { x: number; y: number } {
+  const dx = tx - cx;
+  const dy = ty - cy;
+  if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) return { x: cx, y: cy };
+  const scaleX = Math.abs(dx) > 0.001 ? halfW / Math.abs(dx) : Infinity;
+  const scaleY = Math.abs(dy) > 0.001 ? halfH / Math.abs(dy) : Infinity;
+  const t = Math.min(scaleX, scaleY, 1);
+  return { x: cx + dx * t, y: cy + dy * t };
+}
+
+export function hexToRgba(hex: string | undefined, alpha = 1): string {
+  if (!hex || hex === 'transparent') return 'transparent';
+  const clean = hex.replace('#', '').trim();
+  if (clean.length === 3) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alpha))})`;
+  }
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${Math.max(0, Math.min(1, alpha))})`;
+    }
+  }
+  return hex;
+}
+
