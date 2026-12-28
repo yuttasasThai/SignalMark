@@ -66,6 +66,8 @@ function hasSavedDraftInStorage(): boolean {
     if (!parsed || typeof parsed !== 'object') return false;
     // Treat as an existing unfinished draft if it has markers OR a custom project title / non-empty setup
     if (Array.isArray(parsed.markers) && parsed.markers.length > 0) return true;
+    if (Array.isArray(parsed.textBoxes) && parsed.textBoxes.length > 0) return true;
+    if (Array.isArray(parsed.dashedLines) && parsed.dashedLines.length > 0) return true;
     if (typeof parsed.title === 'string' && parsed.title.trim() !== '' && parsed.title !== 'โปรเจกต์ใหม่') {
       return true;
     }
@@ -249,8 +251,12 @@ export default function App() {
   const [zoomEditMarkerId, setZoomEditMarkerId] = useState<string | null>(null);
   const [showBootScreen, setShowBootScreen] = useState<boolean>(true);
   const [hasSavedDraft, setHasSavedDraft] = useState<boolean>(() => hasSavedDraftInStorage());
-  const [isStartupNewProject, setIsStartupNewProject] = useState<boolean>(true);
-  const [showNewProjectModal, setShowNewProjectModal] = useState<boolean>(true);
+  const [isStartupNewProject, setIsStartupNewProject] = useState<boolean>(
+    () => !hasSavedDraftInStorage()
+  );
+  const [showNewProjectModal, setShowNewProjectModal] = useState<boolean>(
+    () => !hasSavedDraftInStorage()
+  );
   const [isAdminOpen, setIsAdminOpen] = useState<boolean>(false);
   const [linkIdParam] = useState<string | null>(() => {
     try {
@@ -297,6 +303,26 @@ export default function App() {
       // Ignore storage quota issues
     }
   }, [project]);
+
+  // Warn before accidental page refresh, tab close, or swipe-away when a project is active
+  const hasActiveWork =
+    hasSavedDraft ||
+    project.markers.length > 0 ||
+    (project.textBoxes?.length ?? 0) > 0 ||
+    (project.dashedLines?.length ?? 0) > 0 ||
+    project.media.src.startsWith('blob:') ||
+    (project.title.trim() !== '' && project.title !== 'โปรเจกต์ใหม่');
+
+  useEffect(() => {
+    if (!hasActiveWork) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+      return '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasActiveWork]);
 
   // Revoke object URLs on unmount
   useEffect(() => {
